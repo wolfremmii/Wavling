@@ -1,6 +1,6 @@
 [package]
 name = "wavling"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A small desktop widget that draws the music your computer is playing"
 repository = "https://github.com/wolfremmii/Wavling"
@@ -33,6 +33,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 winit = "0.30"
+# Another name, because `windows` is a module of this program.
+winrt = { package = "windows", version = "0.62", features = [
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Control",
+    "Storage_Streams",
+] }
 
 [build-dependencies]
 winresource = "0.1"

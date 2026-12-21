@@ -6,10 +6,13 @@
 mod app;
 mod audio;
 mod locale;
+mod panel;
 mod render;
+mod scene;
 mod screen;
 mod settings;
 mod snapshot;
+mod song;
 mod spectrum;
 mod visuals;
 mod windows;
@@ -23,9 +26,9 @@ use winit::event_loop::EventLoop;
 
 use crate::app::App;
 use crate::locale::Language;
-use crate::settings::Settings;
+use crate::settings::{Settings, THICKNESS, Title};
 use crate::snapshot::Snapshot;
-use crate::visuals::{Background, Growth, Palette, Rgb, Thickness, Visual};
+use crate::visuals::{Background, Growth, Palette, Rgb, Visual};
 
 /// Draws the music that the computer is playing.
 #[derive(Parser)]
@@ -43,17 +46,25 @@ struct Options {
     #[arg(long, value_name = "COLORS", value_parser = colors, conflicts_with = "palette")]
     color: Option<Colors>,
 
+    /// Start with the colors from the cover of the song
+    #[arg(long, conflicts_with_all = ["palette", "color"])]
+    cover_colors: bool,
+
     /// Start with this background
     #[arg(long, value_enum)]
     background: Option<Background>,
 
-    /// Start with lines of this thickness
-    #[arg(long, value_enum)]
-    thickness: Option<Thickness>,
+    /// Start with lines this many times thicker than usual, from 0.4 to 2.5
+    #[arg(long, value_name = "TIMES", value_parser = thickness)]
+    thickness: Option<f32>,
 
     /// Where the bars grow from
     #[arg(long, value_enum)]
     growth: Option<Growth>,
+
+    /// Where the title of the song is
+    #[arg(long, value_enum)]
+    title: Option<Title>,
 
     /// Start on the full screen
     #[arg(long)]
@@ -67,6 +78,14 @@ struct Options {
     #[arg(long, hide = true, value_name = "FILE")]
     snapshot: Option<PathBuf>,
 
+    /// Show this song on the saved picture: "Title|Artist"
+    #[arg(long, hide = true)]
+    song: Option<String>,
+
+    /// Save a picture of the settings window
+    #[arg(long, hide = true)]
+    settings_window: bool,
+
     /// Size of the saved picture
     #[arg(long, hide = true, value_name = "WIDTHxHEIGHT", default_value = "720x300", value_parser = snapshot::size)]
     size: (u32, u32),
@@ -74,6 +93,13 @@ struct Options {
     /// Which second of the invented music to save
     #[arg(long, hide = true, default_value_t = 5.1)]
     time: f32,
+}
+
+fn thickness(text: &str) -> Result<f32, String> {
+    text.parse()
+        .ok()
+        .filter(|times| THICKNESS.contains(times))
+        .ok_or_else(|| "expected a number from 0.4 to 2.5".to_owned())
 }
 
 /// A separate type, because clap treats a list as an option that can be repeated.
@@ -99,15 +125,22 @@ fn colors(text: &str) -> Result<Colors, String> {
 impl Options {
     /// What was asked for on the command line is more important than what was saved.
     fn change(&self, settings: &mut Settings) {
-        settings.visual = self.visual.unwrap_or(settings.visual);
-        settings.palette = self.palette.unwrap_or(settings.palette);
-        if let Some(Colors(colors)) = &self.color {
-            settings.palette = Palette::Custom;
-            settings.custom_colors.clone_from(colors);
+        let look = &mut settings.look;
+        look.visual = self.visual.unwrap_or(look.visual);
+        if let Some(palette) = self.palette {
+            look.palette = palette;
+            look.cover_colors = false;
         }
-        settings.background = self.background.unwrap_or(settings.background);
-        settings.thickness = self.thickness.unwrap_or(settings.thickness);
-        settings.growth = self.growth.unwrap_or(settings.growth);
+        if let Some(Colors(colors)) = &self.color {
+            look.palette = Palette::Custom;
+            look.custom_colors.clone_from(colors);
+            look.cover_colors = false;
+        }
+        look.cover_colors |= self.cover_colors;
+        look.background = self.background.map_or(look.background, Background::opacity);
+        look.thickness = self.thickness.unwrap_or(look.thickness);
+        look.growth = self.growth.unwrap_or(look.growth);
+        look.title = self.title.unwrap_or(look.title);
     }
 }
 
@@ -137,6 +170,9 @@ fn run(options: Options, text: &'static locale::Text) -> Result<(), Box<dyn Erro
             size: options.size,
             time: options.time,
             settings,
+            song: options.song.as_deref().map(snapshot::song),
+            settings_window: options.settings_window,
+            text,
             result: Ok(()),
         };
         EventLoop::new()?.run_app(&mut snapshot)?;

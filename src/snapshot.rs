@@ -11,10 +11,14 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
 use crate::audio;
+use crate::locale::Text;
+use crate::panel::{Board, View};
+use crate::scene::{Frame, Scene};
 use crate::screen::Screen;
 use crate::settings::Settings;
+use crate::song::Song;
 use crate::spectrum::{Analyzer, WINDOW};
-use crate::visuals::{Background, Canvas, Painter};
+use crate::visuals::Canvas;
 
 const RATE: u32 = 48_000;
 const FRAME: f32 = 1.0 / 60.0;
@@ -24,6 +28,10 @@ pub struct Snapshot {
     pub size: (u32, u32),
     pub time: f32,
     pub settings: Settings,
+    pub song: Option<Song>,
+    /// Save the settings window and not the widget.
+    pub settings_window: bool,
+    pub text: &'static Text,
     pub result: Result<(), Box<dyn Error>>,
 }
 
@@ -35,51 +43,68 @@ pub fn size(text: &str) -> Result<(u32, u32), String> {
         .ok_or_else(|| "expected a size such as 1920x1080".to_owned())
 }
 
+/// Reads an invented song such as "Title|Artist".
+pub fn song(text: &str) -> Song {
+    let (title, artist) = text.split_once('|').unwrap_or((text, ""));
+    Song {
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        colors: vec![[178, 126, 150], [122, 150, 196]],
+    }
+}
+
 impl Snapshot {
     fn save(&self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
         let attributes = Window::default_attributes().with_visible(false);
         let screen = Screen::open(event_loop, attributes)?;
-        let (width, height) = self.size;
-        let small = width < 1200;
-        let background = if small {
-            self.settings.background
+        let canvas = if self.settings_window {
+            self.panel()
         } else {
-            Background::Dark
+            self.widget()
         };
-        let style = self.settings.style(background);
-
-        // The picture depends on what happened before, so the music is played from the start.
-        let mut analyzer = Analyzer::new();
-        let mut painter = Painter::new();
-        let mut samples = vec![0.0; WINDOW];
-        let mut canvas = Canvas::new(0.0, 0.0, 1.0);
-        for frame in 0..=(self.time / FRAME) as u32 {
-            audio::demo(&mut samples, RATE, f64::from(frame) * f64::from(FRAME));
-            analyzer.update(&samples, RATE, FRAME);
-            // The small widget is saved twice as large as it is, a wide screen is not.
-            let scale = if small { 2.0 } else { 1.0 };
-            canvas = Canvas::new(width as f32, height as f32, scale);
-            let corner = if small { 16.0 * scale } else { 0.0 };
-            canvas.background(corner, background.opacity());
-            if background == Background::Clear {
-                canvas.fill();
-            }
-            painter.draw(
-                self.settings.visual,
-                &style,
-                &mut canvas,
-                &analyzer.sound,
-                FRAME,
-            );
-        }
-
         let pixels = screen.snapshot(&canvas)?;
         let file = BufWriter::new(File::create(&self.path)?);
-        let mut encoder = png::Encoder::new(file, width, height);
+        let mut encoder = png::Encoder::new(file, canvas.width as u32, canvas.height as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header()?.write_image_data(&pixels)?;
         Ok(())
+    }
+
+    fn panel(&self) -> Canvas {
+        let view = View {
+            text: self.text,
+            settings: &self.settings,
+            colors: Scene::new().colors(&self.settings.look, 1.0),
+        };
+        Board::new().draw(&view, None, 2.0, 0.0)
+    }
+
+    fn widget(&self) -> Canvas {
+        let (width, height) = self.size;
+        // The small widget is saved twice as large as it is, a wide screen is not.
+        let small = width < 1200;
+        let scale = if small { 2.0 } else { 1.0 };
+        let look = &self.settings.look;
+        let frame = Frame {
+            width: width as f32,
+            height: height as f32,
+            scale,
+            corner: if small { 16.0 * scale } else { 0.0 },
+            opacity: if small { look.background } else { 1.0 },
+        };
+
+        // The picture depends on what happened before, so the music is played from the start.
+        let mut analyzer = Analyzer::new();
+        let mut scene = Scene::new();
+        let mut samples = vec![0.0; WINDOW];
+        let mut canvas = Canvas::new(0.0, 0.0, 1.0);
+        for index in 0..=(self.time / FRAME) as u32 {
+            audio::demo(&mut samples, RATE, f64::from(index) * f64::from(FRAME));
+            analyzer.update(&samples, RATE, FRAME);
+            canvas = scene.draw(look, self.song.as_ref(), &analyzer.sound, &frame, FRAME);
+        }
+        canvas
     }
 }
 

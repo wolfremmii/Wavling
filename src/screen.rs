@@ -5,7 +5,8 @@ use std::ffi::CString;
 
 use glutin::config::{Config, ConfigTemplateBuilder};
 use glutin::context::{
-    ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version,
+    ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
+    PossiblyCurrentGlContext, Version,
 };
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
@@ -16,7 +17,6 @@ use winit::window::{Window, WindowAttributes};
 
 use crate::render::Renderer;
 use crate::visuals::Canvas;
-use crate::windows;
 
 pub struct Screen {
     renderer: Renderer,
@@ -49,7 +49,8 @@ impl Screen {
         // SAFETY: the same as above.
         let surface = unsafe { display.create_window_surface(&config, &attributes)? };
         let context = context.make_current(&surface)?;
-        // Some drivers keep the processor busy while they wait for the monitor, see `show`.
+        // Some drivers keep the processor busy while they wait for the monitor, so the widget does
+        // it by itself.
         let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
 
         // SAFETY: the context is current, and the display returns its functions.
@@ -66,16 +67,24 @@ impl Screen {
         })
     }
 
+    /// The settings have a window and a context of their own.
+    fn use_context(&self) {
+        if !self.context.is_current() {
+            // A failure means one missed picture, and the next one comes in a moment.
+            let _ = self.context.make_current(&self.surface);
+        }
+    }
+
     pub fn resize(&self) {
+        self.use_context();
         self.window.resize_surface(&self.surface, &self.context);
     }
 
-    /// Shows the shapes. Waits until the monitor is ready for the next picture.
+    /// Shows a picture. The caller waits for the monitor.
     pub fn show(&self, canvas: &Canvas) {
+        self.use_context();
         self.renderer.draw(canvas);
-        // A failure means one missed picture, and the next one comes in a moment.
         let _ = self.surface.swap_buffers(&self.context);
-        windows::wait_for_monitor();
     }
 
     pub fn snapshot(&self, canvas: &Canvas) -> Result<Vec<u8>, String> {

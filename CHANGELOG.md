@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 (2026-12-21)
+
+- Colors from the cover of the song that is playing.
+- Title and artist of the song under or over the picture.
+- A settings window with live previews and sliders: background, line thickness, sensitivity, speed
+  and headphone delay. The menu is shorter.
+- Three more pictures: a ring, stars and liquid.
+- Up to six saved looks with names. The N key switches between them.
+- New keys: 5 to 7 for the new pictures, S for the settings, N for the next look.
+- `--thickness` takes a number instead of a word.
+
 ## 0.2.0 (2026-12-21)
 
 - The background can be half-transparent or turned off.

@@ -8,7 +8,15 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX,
+    DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD, GdiFlush,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -234,6 +242,126 @@ unsafe extern "system" fn tray_message(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// How much of every pixel is covered by letters.
+pub struct Letters {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Draws one line of text with the font of Windows. It has letters of almost every language, or
+/// knows another font that has them.
+pub fn write_text(text: &str, size: u32, bold: bool, room: u32) -> Option<Letters> {
+    // Drawn larger and made smaller, so the letters keep their shape in any size.
+    const TIMES: usize = 4;
+    let mut text: Vec<u16> = text.encode_utf16().take(500).collect();
+    if text.is_empty() {
+        return None;
+    }
+    let weight = if bold { FW_SEMIBOLD } else { FW_NORMAL };
+    let flags = DT_SINGLELINE | DT_NOPREFIX;
+    // SAFETY: every object is used only between its creation and its destruction. `bits` points to
+    // the pixels of `bitmap`, which has 4 bytes for each of them.
+    unsafe {
+        let context = CreateCompatibleDC(null_mut());
+        let font = CreateFontW(
+            -((size as usize * TIMES) as i32),
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            0,
+            0,
+            ANTIALIASED_QUALITY.into(),
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let old_font = SelectObject(context, font);
+        let mut area = RECT::default();
+        let length = text.len() as i32;
+        DrawTextW(
+            context,
+            text.as_mut_ptr(),
+            length,
+            &mut area,
+            flags | DT_CALCRECT,
+        );
+        let width = (area.right as usize).div_ceil(TIMES).min(room as usize);
+        let height = (area.bottom as usize).div_ceil(TIMES);
+        let (wide_width, wide_height) = (width * TIMES, height * TIMES);
+
+        let format = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: wide_width as i32,
+                // A negative height means that the first row is at the top.
+                biHeight: -(wide_height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(context, &format, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let mut letters = None;
+        if !bitmap.is_null() && !bits.is_null() {
+            let old_bitmap = SelectObject(context, bitmap);
+            SetBkMode(context, TRANSPARENT as i32);
+            SetTextColor(context, 0x00ff_ffff);
+            area.right = wide_width as i32;
+            area.bottom = wide_height as i32;
+            DrawTextW(
+                context,
+                text.as_mut_ptr(),
+                length,
+                &mut area,
+                flags | DT_END_ELLIPSIS,
+            );
+            GdiFlush();
+            let all = std::slice::from_raw_parts(bits.cast::<[u8; 4]>(), wide_width * wide_height);
+            let covered = |pixel: usize| {
+                let (x, y) = (pixel % width * TIMES, pixel / width * TIMES);
+                let sum: u32 = (0..TIMES * TIMES)
+                    .map(|part| (x + part % TIMES, y + part / TIMES))
+                    .map(|(x, y)| u32::from(all[y * wide_width + x][1]))
+                    .sum();
+                (sum / (TIMES * TIMES) as u32) as u8
+            };
+            letters = Some(Letters {
+                width: width as u32,
+                height: height as u32,
+                pixels: (0..width * height).map(covered).collect(),
+            });
+            SelectObject(context, old_bitmap);
+        }
+        DeleteObject(bitmap);
+        SelectObject(context, old_font);
+        DeleteObject(font);
+        DeleteDC(context);
+        letters
+    }
+}
+
+/// Makes the title of an ordinary window dark. It stays light in the first versions of Windows 10.
+pub fn make_title_dark(class: &str) {
+    let dark: i32 = 1;
+    // SAFETY: the text and the number live until the calls return, and Windows checks the handle.
+    unsafe {
+        let window = FindWindowW(wide(class).as_ptr(), null());
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            size_of_val(&dark) as u32,
+        );
+    }
+}
+
 /// A window that lets clicks through is of a special kind, and Windows does not show it before its
 /// opacity is set.
 pub fn make_opaque(class: &str) {
@@ -425,4 +553,22 @@ pub fn regional_format() -> Option<String> {
     // The length includes the final zero, and 0 means an error.
     let length = usize::try_from(length).ok()?.checked_sub(1)?;
     String::from_utf16(name.get(0..length)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_text() {
+        let write = |text: &str, room: u32| write_text(text, 16, false, room);
+        let short = write("Wave", 500).unwrap();
+        assert!((25..60).contains(&short.width) && (18..30).contains(&short.height));
+        assert_eq!(short.pixels.len(), (short.width * short.height) as usize);
+        assert!(short.pixels.iter().any(|pixel| *pixel > 200));
+        assert!(write("Волна и 波", 500).unwrap().width > short.width);
+        // A long text is cut.
+        assert_eq!(write(&"long ".repeat(50), 80).unwrap().width, 80);
+        assert!(write("", 80).is_none());
+    }
 }

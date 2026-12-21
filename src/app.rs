@@ -18,10 +18,13 @@ use winit::window::{
 
 use crate::audio::Capture;
 use crate::locale::Text;
+use crate::panel::{Panel, View, Wish};
+use crate::scene::{Frame, Scene};
 use crate::screen::Screen;
-use crate::settings::{DELAYS, Motion, Place, Settings};
+use crate::settings::{Place, Settings, Title};
+use crate::song::{Song, Watcher};
 use crate::spectrum::{Analyzer, WINDOW};
-use crate::visuals::{Background, Canvas, Growth, Painter, Palette, Rgb, Thickness, Visual, next};
+use crate::visuals::{Background, Growth, Palette, Rgb, Visual, next};
 use crate::windows::{self, Item};
 
 /// The name that Windows knows this kind of window by.
@@ -48,7 +51,7 @@ const SHORTEST_FRAME: Duration = Duration::from_millis(5);
 const HIDE_CURSOR_AFTER: Duration = Duration::from_secs(2);
 const SAVE_AFTER: Duration = Duration::from_secs(1);
 
-/// What can be chosen in the menu or with a key.
+/// What can be chosen in the menu, in the settings or with a key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Show(Visual),
@@ -57,11 +60,19 @@ pub enum Command {
     PickColor {
         second: bool,
     },
-    Put(Background),
-    Thickness(Thickness),
+    CoverColors(bool),
+    /// Opacity of the card.
+    Background(f32),
+    Thickness(f32),
+    Sensitivity(f32),
+    Motion(f32),
     Growth(Growth),
-    Motion(Motion),
+    Title(Title),
     ResetLook,
+    SaveLook,
+    UseLook(usize),
+    RemoveLook(usize),
+    Settings,
     Lock,
     ClickThrough,
     StartWithWindows(bool),
@@ -77,6 +88,8 @@ pub enum News {
     MenuClosed(Option<Command>),
     /// The color dialog has closed.
     ColorChosen { color: Option<Rgb>, second: bool },
+    /// Another song plays, or none.
+    Song(Option<Song>),
     /// The icon near the clock was clicked.
     TrayClicked,
 }
@@ -94,12 +107,18 @@ pub struct App {
     proxy: EventLoopProxy<News>,
 
     screen: Option<Screen>,
+    /// The settings window.
+    panel: Option<Panel>,
     pub failure: Option<String>,
     capture: Capture,
     samples: Vec<f32>,
     analyzer: Analyzer,
-    painter: Painter,
+    scene: Scene,
+    songs: Watcher,
+    song: Option<Song>,
     last_frame: Instant,
+    /// Time between the last two pictures in seconds.
+    elapsed: f32,
 
     full_screen: bool,
     /// The menu or the color dialog.
@@ -122,19 +141,28 @@ impl App {
         full_screen: bool,
         proxy: EventLoopProxy<News>,
     ) -> Self {
-        Self {
+        let news = proxy.clone();
+        let songs = Watcher::start(move |song| {
+            // The other side is gone only when the program is closing.
+            let _ = news.send_event(News::Song(song));
+        });
+        let app = Self {
             text,
             settings,
             settings_path,
             unsaved_since: None,
             proxy,
             screen: None,
+            panel: None,
             failure: None,
             capture: Capture::start(),
             samples: vec![0.0; WINDOW],
             analyzer: Analyzer::new(),
-            painter: Painter::new(),
+            scene: Scene::new(),
+            songs,
+            song: None,
             last_frame: Instant::now(),
+            elapsed: 0.0,
             full_screen,
             menu_open: false,
             display_kept_on: false,
@@ -144,61 +172,133 @@ impl App {
             mouse_inside: false,
             press: None,
             last_click: None,
-        }
+        };
+        app.follow_songs();
+        app
     }
 
-    /// Reads the latest sound. Returns the time since the last call in seconds.
-    fn listen(&mut self) -> f32 {
+    /// Asks for songs only while something from them is shown.
+    fn follow_songs(&self) {
+        let look = &self.settings.look;
+        self.songs
+            .set_wanted(look.cover_colors || look.title != Title::Off);
+    }
+
+    /// Reads the latest sound.
+    fn listen(&mut self) {
         let now = Instant::now();
         // After a pause the picture continues and does not jump.
-        let elapsed = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.elapsed = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         let delay = Duration::from_millis(self.settings.delay_ms);
         let rate = self.capture.read(&mut self.samples, delay);
-        self.analyzer.smoothness = self.settings.motion.smoothness();
-        self.analyzer.update(&self.samples, rate, elapsed);
-        elapsed
+        self.analyzer.smoothness = 1.0 / self.settings.look.motion;
+        self.analyzer.sensitivity = self.settings.look.sensitivity;
+        self.analyzer.update(&self.samples, rate, self.elapsed);
     }
 
     fn is_moving(&self) -> bool {
-        !self.analyzer.sound.is_silent() || self.painter.is_moving(self.settings.visual)
+        !self.analyzer.sound.is_silent() || self.scene.is_moving(&self.settings.look)
     }
 
     fn draw(&mut self) {
         if let Some(rest) = SHORTEST_FRAME.checked_sub(self.last_frame.elapsed()) {
             thread::sleep(rest);
         }
-        let elapsed = self.listen();
+        self.listen();
         let Some(screen) = &self.screen else { return };
         let size = screen.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
         }
         let scale = screen.window.scale_factor() as f32;
-        let mut canvas = Canvas::new(size.width as f32, size.height as f32, scale);
-        let background = if self.full_screen {
-            canvas.background(0.0, 1.0);
-            Background::Dark
-        } else {
-            let background = self.settings.background;
-            let mut opacity = background.opacity();
-            if self.mouse_inside && !self.settings.locked {
-                opacity = opacity.max(CARD_UNDER_MOUSE);
-            }
-            canvas.background(CORNER as f32 * scale, opacity);
-            if background == Background::Clear {
-                canvas.fill();
-            }
-            background
+        let mut frame = Frame {
+            width: size.width as f32,
+            height: size.height as f32,
+            scale,
+            corner: 0.0,
+            opacity: 1.0,
         };
-        self.painter.draw(
-            self.settings.visual,
-            &self.settings.style(background),
-            &mut canvas,
+        if !self.full_screen {
+            frame.corner = CORNER as f32 * scale;
+            frame.opacity = self.settings.look.background;
+            if self.mouse_inside && !self.settings.locked {
+                frame.opacity = frame.opacity.max(CARD_UNDER_MOUSE);
+            }
+        }
+        let canvas = self.scene.draw(
+            &self.settings.look,
+            self.song.as_ref(),
             &self.analyzer.sound,
-            elapsed,
+            &frame,
+            self.elapsed,
         );
         screen.show(&canvas);
+        // The settings follow at the same pace, so only one of the windows waits.
+        windows::wait_for_monitor();
+        if let Some(panel) = &self.panel {
+            panel.window().request_redraw();
+        }
+    }
+
+    fn open_panel(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(panel) = &self.panel {
+            panel.window().set_minimized(false);
+            panel.window().focus_window();
+            return;
+        }
+        match Panel::open(event_loop, self.text, self.settings.always_on_top) {
+            Ok(panel) => self.panel = Some(panel),
+            Err(error) => {
+                windows::show_error(&error.to_string());
+                return;
+            }
+        }
+        self.draw_panel();
+        if let Some(panel) = &self.panel {
+            panel.window().set_visible(true);
+            panel.window().focus_window();
+        }
+    }
+
+    fn view(&self) -> View<'_> {
+        View {
+            text: self.text,
+            settings: &self.settings,
+            colors: self.scene.colors(&self.settings.look, 1.0),
+        }
+    }
+
+    fn draw_panel(&mut self) {
+        // Taken out for a moment, because the window also reads the rest of the program.
+        if let Some(mut panel) = self.panel.take() {
+            panel.draw(&self.view(), &self.analyzer.sound, self.elapsed);
+            self.panel = Some(panel);
+        }
+    }
+
+    fn panel_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.draw_panel();
+            return;
+        }
+        let Some(mut panel) = self.panel.take() else {
+            return;
+        };
+        let wishes = panel.handle(event, &self.view());
+        self.panel = Some(panel);
+        for wish in wishes {
+            match wish {
+                Wish::Run(command) => self.run(command, event_loop),
+                Wish::Rename(index, name) => {
+                    if let Some(saved) = self.settings.looks.get_mut(index) {
+                        saved.name = name;
+                    }
+                    self.changed();
+                }
+                Wish::Close => self.panel = None,
+            }
+        }
     }
 
     /// Things that happen by themselves after some time.
@@ -267,17 +367,38 @@ impl App {
 
     fn run(&mut self, command: Command, event_loop: &ActiveEventLoop) {
         match command {
-            Command::Show(visual) => self.settings.visual = visual,
-            Command::Paint(palette) => self.settings.palette = palette,
+            Command::Show(visual) => self.settings.look.visual = visual,
+            Command::Paint(palette) => {
+                self.settings.look.palette = palette;
+                self.settings.look.cover_colors = false;
+            }
             Command::PickColor { second } => {
                 self.pick_color(second);
                 return;
             }
-            Command::Put(background) => self.settings.background = background,
-            Command::Thickness(thickness) => self.settings.thickness = thickness,
-            Command::Growth(growth) => self.settings.growth = growth,
-            Command::Motion(motion) => self.settings.motion = motion,
+            Command::CoverColors(enabled) => self.settings.look.cover_colors = enabled,
+            Command::Background(opacity) => self.settings.look.background = opacity,
+            Command::Thickness(thickness) => self.settings.look.thickness = thickness,
+            Command::Sensitivity(sensitivity) => self.settings.look.sensitivity = sensitivity,
+            Command::Motion(motion) => self.settings.look.motion = motion,
+            Command::Growth(growth) => self.settings.look.growth = growth,
+            Command::Title(title) => self.settings.look.title = title,
             Command::ResetLook => self.settings.reset_look(),
+            Command::SaveLook => self.settings.save_look(self.text.new_look),
+            Command::UseLook(index) => {
+                if let Some(saved) = self.settings.looks.get(index) {
+                    self.settings.look = saved.look.clone();
+                }
+            }
+            Command::RemoveLook(index) => {
+                if index < self.settings.looks.len() {
+                    self.settings.looks.remove(index);
+                }
+            }
+            Command::Settings => {
+                self.open_panel(event_loop);
+                return;
+            }
             Command::Lock => {
                 self.settings.locked = !self.settings.locked;
                 if let Some(screen) = &self.screen {
@@ -290,7 +411,6 @@ impl App {
             }
             Command::StartWithWindows(enabled) => {
                 windows::start_with_windows(enabled);
-                return;
             }
             Command::Delay(delay) => self.settings.delay_ms = delay,
             Command::AlwaysOnTop => {
@@ -317,6 +437,10 @@ impl App {
                 return;
             }
         }
+        if let Some(panel) = &mut self.panel {
+            panel.after(command, &self.settings);
+        }
+        self.follow_songs();
         self.changed();
     }
 
@@ -337,9 +461,9 @@ impl App {
             return;
         }
         self.menu_open = true;
-        let start = match (&self.settings.custom_colors[..], second) {
+        let start = match (&self.settings.look.custom_colors[..], second) {
             ([_, color], true) | ([color, ..], false) => *color,
-            _ => self.settings.style(Background::Dark).colors.main(),
+            _ => self.scene.colors(&self.settings.look, 1.0).main(),
         };
         let proxy = self.proxy.clone();
         thread::spawn(move || {
@@ -349,17 +473,20 @@ impl App {
     }
 
     fn use_color(&mut self, color: Rgb, second: bool) {
+        let shown = self.scene.colors(&self.settings.look, 1.0).main();
+        let look = &mut self.settings.look;
         if second {
             // The second color joins the one that is on the screen now.
-            let first = match self.settings.custom_colors.first() {
-                Some(first) if self.settings.palette == Palette::Custom => *first,
-                _ => self.settings.style(Background::Dark).colors.main(),
+            let first = match look.custom_colors.first() {
+                Some(first) if look.palette == Palette::Custom => *first,
+                _ => shown,
             };
-            self.settings.custom_colors = vec![first, color];
+            look.custom_colors = vec![first, color];
         } else {
-            self.settings.custom_colors = vec![color];
+            look.custom_colors = vec![color];
         }
-        self.settings.palette = Palette::Custom;
+        look.palette = Palette::Custom;
+        look.cover_colors = false;
         self.changed();
     }
 
@@ -411,12 +538,7 @@ impl App {
         self.menu_open = true;
         self.press = None;
         self.show_mouse(true);
-        let items = menu(
-            self.text,
-            &self.settings,
-            self.full_screen,
-            windows::starts_with_windows(),
-        );
+        let items = menu(self.text, &self.settings, self.full_screen);
         let proxy = self.proxy.clone();
         // The picture keeps moving, because the menu waits in its own thread.
         thread::spawn(move || {
@@ -548,7 +670,23 @@ impl ApplicationHandler<News> for App {
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + IDLE));
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.window().id() == id)
+        {
+            self.panel_event(event_loop, &event);
+            return;
+        }
+        // The last events of a closed settings window go nowhere.
+        if self
+            .screen
+            .as_ref()
+            .is_some_and(|screen| screen.window.id() != id)
+        {
+            return;
+        }
         match event {
             WindowEvent::RedrawRequested => {
                 self.draw();
@@ -593,17 +731,29 @@ impl ApplicationHandler<News> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, news: News) {
-        if matches!(news, News::TrayClicked) {
-            self.open_menu();
-            return;
+        match news {
+            News::TrayClicked => {
+                self.open_menu();
+                return;
+            }
+            News::Song(song) => {
+                self.song = song;
+                if let Some(screen) = &self.screen {
+                    screen.window.request_redraw();
+                }
+                return;
+            }
+            _ => {}
         }
         self.menu_open = false;
         self.mouse_moved = Instant::now();
         // The menu has taken the keyboard.
-        if let (Some(screen), News::MenuClosed(Some(_)) | News::ColorChosen { .. }) =
-            (&self.screen, &news)
-        {
-            screen.window.focus_window();
+        if matches!(news, News::MenuClosed(Some(_)) | News::ColorChosen { .. }) {
+            if let Some(panel) = &self.panel {
+                panel.window().focus_window();
+            } else if let Some(screen) = &self.screen {
+                screen.window.focus_window();
+            }
         }
         match news {
             News::MenuClosed(Some(command)) => self.run(command, event_loop),
@@ -623,7 +773,7 @@ impl ApplicationHandler<News> for App {
     }
 }
 
-fn icon() -> Option<Icon> {
+pub fn icon() -> Option<Icon> {
     Icon::from_resource(windows::ICON, None).ok()
 }
 
@@ -735,112 +885,100 @@ fn command_for(
     full_screen: bool,
     settings: &Settings,
 ) -> Option<Command> {
-    let step = |step| Some(Command::Show(next(&Visual::ALL, settings.visual, step)));
+    let look = &settings.look;
+    let step = |step| Some(Command::Show(next(&Visual::ALL, look.visual, step)));
     match key {
         KeyCode::Space | KeyCode::ArrowRight => step(1),
         KeyCode::ArrowLeft => step(-1),
         KeyCode::KeyC => {
             let mut all = Palette::ALL.to_vec();
-            if !settings.custom_colors.is_empty() {
+            if !look.custom_colors.is_empty() {
                 all.push(Palette::Custom);
             }
-            Some(Command::Paint(next(&all, settings.palette, 1)))
+            Some(Command::Paint(next(&all, look.palette, 1)))
         }
         KeyCode::Digit1 => Some(Command::Show(Visual::Bars)),
         KeyCode::Digit2 => Some(Command::Show(Visual::Wave)),
         KeyCode::Digit3 => Some(Command::Show(Visual::Circle)),
         KeyCode::Digit4 => Some(Command::Show(Visual::Particles)),
+        KeyCode::Digit5 => Some(Command::Show(Visual::Ring)),
+        KeyCode::Digit6 => Some(Command::Show(Visual::Stars)),
+        KeyCode::Digit7 => Some(Command::Show(Visual::Liquid)),
         // Holding these keys would switch back and forth.
         _ if repeat => None,
         KeyCode::KeyF | KeyCode::F11 | KeyCode::Enter => Some(Command::FullScreen),
         KeyCode::Escape if full_screen => Some(Command::FullScreen),
         KeyCode::KeyT => Some(Command::AlwaysOnTop),
         KeyCode::KeyB => {
-            let background = next(&Background::ALL, settings.background, 1);
-            Some(Command::Put(background))
+            let all = Background::ALL.map(Background::opacity);
+            Some(Command::Background(next(&all, look.background, 1)))
+        }
+        KeyCode::KeyS => Some(Command::Settings),
+        KeyCode::KeyN if !settings.looks.is_empty() => {
+            let next = settings.current_look().map_or(0, |index| index + 1);
+            Some(Command::UseLook(next % settings.looks.len()))
         }
         KeyCode::KeyL => Some(Command::Lock),
         _ => None,
     }
 }
 
-fn menu(
-    text: &Text,
-    settings: &Settings,
-    full_screen: bool,
-    starts_with_windows: bool,
-) -> Vec<Item<Command>> {
+fn menu(text: &Text, settings: &Settings, full_screen: bool) -> Vec<Item<Command>> {
+    let look = &settings.look;
     let mut items: Vec<_> = Visual::ALL
         .iter()
         .enumerate()
         .map(|(index, visual)| {
             let label = format!("{}\t{}", text.visual(*visual), index + 1);
-            choice(&label, *visual == settings.visual, Command::Show(*visual))
+            choice(&label, *visual == look.visual, Command::Show(*visual))
         })
         .collect();
 
-    let has_second = settings.palette == Palette::Custom && settings.custom_colors.len() == 2;
-    let own = settings.palette == Palette::Custom && !has_second;
+    let palette = (!look.cover_colors).then_some(look.palette);
+    let own = palette == Some(Palette::Custom);
+    let has_second = look.custom_colors.len() == 2;
     let (gradients, plain): (Vec<_>, Vec<_>) = Palette::ALL
         .into_iter()
         .partition(|palette| palette.is_gradient());
-    let paint = |all: &[Palette]| {
-        choices(
-            all,
-            settings.palette,
-            |palette| text.palette(palette),
-            Command::Paint,
-        )
+    let paint = |item: &Palette| {
+        let chosen = palette == Some(*item);
+        choice(text.palette(*item), chosen, Command::Paint(*item))
     };
-    let mut colors = paint(&plain);
+    let mut colors = vec![
+        choice(
+            text.cover_colors,
+            look.cover_colors,
+            Command::CoverColors(!look.cover_colors),
+        ),
+        Item::Line,
+    ];
+    colors.extend(plain.iter().map(paint));
     colors.push(Item::Line);
-    colors.extend(paint(&gradients));
+    colors.extend(gradients.iter().map(paint));
     colors.extend([
         Item::Line,
         choice(
             text.palette(Palette::Custom),
-            own,
+            own && !has_second,
             Command::PickColor { second: false },
         ),
         choice(
             text.second_color,
-            has_second,
+            own && has_second,
             Command::PickColor { second: true },
         ),
     ]);
 
-    let backgrounds = choices(
-        &Background::ALL,
-        settings.background,
-        |background| text.background(background),
-        Command::Put,
-    );
-    let thicknesses = choices(
-        &Thickness::ALL,
-        settings.thickness,
-        |thickness| text.thickness(thickness),
-        Command::Thickness,
-    );
-    let growths = choices(
-        &Growth::ALL,
-        settings.growth,
-        |growth| text.growth(growth),
-        Command::Growth,
-    );
-    let motions = choices(
-        &Motion::ALL,
-        settings.motion,
-        |motion| text.motion(motion),
-        Command::Motion,
-    );
-    let delays = DELAYS
-        .iter()
-        .map(|delay| {
-            let label = match delay {
-                0 => text.no_delay.to_owned(),
-                delay => format!("{delay} {}", text.milliseconds),
-            };
-            choice(&label, *delay == settings.delay_ms, Command::Delay(*delay))
+    let backgrounds = Background::ALL
+        .into_iter()
+        .map(|background| {
+            let opacity = background.opacity();
+            let chosen = opacity == look.background;
+            choice(
+                text.background(background),
+                chosen,
+                Command::Background(opacity),
+            )
         })
         .collect();
 
@@ -848,10 +986,18 @@ fn menu(
         Item::Line,
         Item::Group(format!("{}\tC", text.color), colors),
         Item::Group(format!("{}\tB", text.background), backgrounds),
-        Item::Group(text.thickness.to_owned(), thicknesses),
-        Item::Group(text.growth.to_owned(), growths),
-        Item::Group(text.motion.to_owned(), motions),
-        choice(text.reset_look, false, Command::ResetLook),
+    ]);
+    if !settings.looks.is_empty() {
+        let current = settings.current_look();
+        let looks = settings.looks.iter().enumerate().map(|(index, saved)| {
+            // A single sign would underline the next letter.
+            let name = saved.name.replace('&', "&&");
+            choice(&name, current == Some(index), Command::UseLook(index))
+        });
+        items.push(Item::Group(format!("{}\tN", text.looks), looks.collect()));
+    }
+    items.extend([
+        choice(&format!("{}\tS", text.settings), false, Command::Settings),
         Item::Line,
         choice(
             &format!("{}\tF11", text.full_screen),
@@ -869,16 +1015,9 @@ fn menu(
             Command::Lock,
         ),
         choice(
-            text.click_through,
+            text.click_through_help,
             settings.click_through,
             Command::ClickThrough,
-        ),
-        Item::Line,
-        Item::Group(text.delay.to_owned(), delays),
-        choice(
-            text.start_with_windows,
-            starts_with_windows,
-            Command::StartWithWindows(!starts_with_windows),
         ),
         Item::Line,
         choice(text.close, false, Command::Close),
@@ -892,18 +1031,6 @@ fn choice(label: &str, checked: bool, action: Command) -> Item<Command> {
         checked,
         action,
     }
-}
-
-/// One menu item for every value, with a mark at the current one.
-fn choices<T: Copy + PartialEq>(
-    all: &[T],
-    current: T,
-    label: impl Fn(T) -> &'static str,
-    action: impl Fn(T) -> Command,
-) -> Vec<Item<Command>> {
-    all.iter()
-        .map(|item| choice(label(*item), *item == current, action(*item)))
-        .collect()
 }
 
 #[cfg(test)]
@@ -929,7 +1056,7 @@ mod tests {
         let wave = Some(Command::Show(Visual::Wave));
         assert_eq!(press(KeyCode::Space, false, false), wave);
         assert_eq!(press(KeyCode::Space, true, false), wave);
-        let last = Some(Command::Show(Visual::Particles));
+        let last = Some(Command::Show(Visual::Liquid));
         assert_eq!(press(KeyCode::ArrowLeft, false, false), last);
         let full_screen = Some(Command::FullScreen);
         assert_eq!(press(KeyCode::F11, false, false), full_screen);
@@ -937,22 +1064,35 @@ mod tests {
         // Escape leaves the full screen and never closes the widget.
         assert_eq!(press(KeyCode::Escape, false, true), full_screen);
         assert_eq!(press(KeyCode::Escape, false, false), None);
-        let glass = Some(Command::Put(Background::Glass));
+        let glass = Some(Command::Background(0.55));
         assert_eq!(press(KeyCode::KeyB, false, false), glass);
     }
 
     #[test]
     fn own_color_joins_the_others() {
-        let mut settings = Settings {
-            palette: Palette::Rainbow,
-            ..Settings::default()
-        };
+        let mut settings = Settings::default();
+        settings.look.palette = Palette::Rainbow;
         let next = |settings: &Settings| command_for(KeyCode::KeyC, false, false, settings);
         assert_eq!(next(&settings), Some(Command::Paint(Palette::Mist)));
-        settings.custom_colors = vec![[1, 2, 3]];
+        settings.look.custom_colors = vec![[1, 2, 3]];
         assert_eq!(next(&settings), Some(Command::Paint(Palette::Custom)));
-        settings.palette = Palette::Custom;
+        settings.look.palette = Palette::Custom;
         assert_eq!(next(&settings), Some(Command::Paint(Palette::Mist)));
+    }
+
+    #[test]
+    fn a_key_switches_saved_looks() {
+        let mut settings = Settings::default();
+        let next = |settings: &Settings| command_for(KeyCode::KeyN, false, false, settings);
+        assert_eq!(next(&settings), None);
+        settings.save_look("Look");
+        settings.look.visual = Visual::Stars;
+        settings.save_look("Look");
+        assert_eq!(next(&settings), Some(Command::UseLook(0)));
+        settings.look = settings.looks[0].look.clone();
+        assert_eq!(next(&settings), Some(Command::UseLook(1)));
+        settings.look.thickness = 2.0;
+        assert_eq!(next(&settings), Some(Command::UseLook(0)));
     }
 
     #[test]

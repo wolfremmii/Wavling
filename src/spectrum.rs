@@ -46,6 +46,8 @@ pub struct Analyzer {
     since_beat: f32,
     /// More than 1 makes the movement calmer, less than 1 makes it sharper.
     pub smoothness: f32,
+    /// More than 1 makes quiet tones higher, less than 1 leaves only the loud ones.
+    pub sensitivity: f32,
     pub sound: Sound,
 }
 
@@ -67,6 +69,7 @@ impl Analyzer {
             bass_average: 0.0,
             since_beat: 1.0,
             smoothness: 1.0,
+            sensitivity: 1.0,
             sound: Sound {
                 bands: [0.0; BANDS],
                 level: 0.0,
@@ -109,6 +112,7 @@ impl Analyzer {
             if band < BANDS / 8 {
                 bass += target / (BANDS / 8) as f32;
             }
+            let target = target.powf(1.0 / self.sensitivity);
             let speed = if target > *value { RISE } else { FALL };
             *value = approach(*value, target, elapsed, speed * self.smoothness);
             if *value < 0.002 {
@@ -227,6 +231,20 @@ mod tests {
         assert!((height(1.0) - height(0.05)).abs() < 0.1);
         // Noise of a silent sound card stays invisible.
         assert!(height(0.00005) < 0.1);
+    }
+
+    #[test]
+    fn sensitivity_changes_quiet_tones() {
+        let average = |sensitivity: f32| {
+            let mut analyzer = Analyzer::new();
+            analyzer.sensitivity = sensitivity;
+            let sound = |time| tone(1000.0)(time) + 0.05 * tone(4000.0)(time);
+            play(&mut analyzer, 1.0, sound);
+            assert!(analyzer.sound.loudest(0.0, 1.0) > 0.9);
+            analyzer.sound.level
+        };
+        let [low, usual, high] = [0.5, 1.0, 2.0].map(average);
+        assert!(low * 1.1 < usual && usual * 1.1 < high);
     }
 
     #[test]
