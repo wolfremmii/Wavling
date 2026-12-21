@@ -2,14 +2,15 @@
 
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
@@ -32,17 +33,23 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HMENU, IMAGE_ICON,
-    LWA_ALPHA, LoadImageW, MB_ICONERROR, MB_SETFOREGROUND, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-    SPI_GETWORKAREA, SW_RESTORE, SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow,
-    SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, HMENU, HWND_BOTTOM,
+    HWND_TOP, IMAGE_ICON, IsIconic, IsWindowVisible, LWA_ALPHA, LoadImageW, MB_ICONERROR,
+    MB_SETFOREGROUND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SPI_GETWORKAREA, STYLESTRUCT,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOWPOS, WM_APP, WM_LBUTTONUP,
+    WM_RBUTTONUP, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::settings::Place;
 use crate::visuals::Rgb;
@@ -240,6 +247,161 @@ unsafe extern "system" fn tray_message(
     }
     // SAFETY: these are the values that Windows has just given.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// The widget lies on the desktop, under the windows of all programs.
+static ON_DESKTOP: AtomicBool = AtomicBool::new(false);
+
+fn handle(window: &impl HasWindowHandle) -> HWND {
+    match window.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as HWND,
+        _ => null_mut(),
+    }
+}
+
+/// Takes the window away from the taskbar and from Alt+Tab, and lets it lie on the desktop. The
+/// window must be hidden and belong to this thread.
+pub fn make_widget(window: &impl HasWindowHandle) {
+    let window = handle(window);
+    // SAFETY: `widget_message` has the right signature, and Windows checks the handle itself.
+    unsafe {
+        SetWindowSubclass(window, Some(widget_message), 1, 0);
+        // The style does not change here. `widget_message` corrects every new one.
+        SetWindowLongW(window, GWL_EXSTYLE, GetWindowLongW(window, GWL_EXSTYLE));
+    }
+}
+
+unsafe extern "system" fn widget_message(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: with these messages Windows gives a structure that the window may change.
+    unsafe {
+        if message == WM_STYLECHANGING && wparam as i32 == GWL_EXSTYLE {
+            let style = &mut (*(lparam as *mut STYLESTRUCT)).styleNew;
+            *style = *style & !WS_EX_APPWINDOW | WS_EX_TOOLWINDOW;
+        }
+        // For example, a click would bring the widget to the front.
+        if message == WM_WINDOWPOSCHANGING && ON_DESKTOP.load(Ordering::Relaxed) {
+            let change = &mut *(lparam as *mut WINDOWPOS);
+            let above = GetWindow(desktop(), GW_HWNDPREV);
+            if above == window {
+                change.flags |= SWP_NOZORDER;
+            } else {
+                change.hwndInsertAfter = above;
+            }
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+}
+
+/// The window with the wallpaper and the icons. "Show desktop" (Win+D) brings it to the front.
+fn desktop() -> HWND {
+    let class = wide("WorkerW");
+    let mut window = null_mut();
+    // SAFETY: the texts live until the calls return, and Windows checks the handles itself.
+    unsafe {
+        loop {
+            // From the front to the back. Explorer has many hidden windows of this kind.
+            window = FindWindowExW(null_mut(), window, class.as_ptr(), null());
+            if window.is_null() {
+                return FindWindowW(wide("Progman").as_ptr(), null());
+            }
+            if IsWindowVisible(window) != 0 {
+                return window;
+            }
+        }
+    }
+}
+
+/// Puts the widget on the desktop, or in front of the windows.
+pub fn put_on_desktop(window: &impl HasWindowHandle, enabled: bool) {
+    ON_DESKTOP.store(enabled, Ordering::Relaxed);
+    let place = if enabled { HWND_BOTTOM } else { HWND_TOP };
+    change_order(handle(window), place);
+}
+
+fn change_order(window: HWND, place: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: Windows checks the handles itself.
+    unsafe { SetWindowPos(window, place, 0, 0, 0, 0, flags) };
+}
+
+/// The desktop moves to the front and back without telling anybody, so the widget looks after it.
+pub fn stay_on_desktop(window: &impl HasWindowHandle) {
+    if !ON_DESKTOP.load(Ordering::Relaxed) {
+        return;
+    }
+    let widget = handle(window);
+    // SAFETY: Windows checks the handles itself.
+    let above = |window: HWND| unsafe { GetWindow(window, GW_HWNDPREV) };
+    let in_the_way = |window: HWND| unsafe {
+        let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
+        !tool && IsWindowVisible(window) != 0 && IsIconic(window) == 0
+    };
+    // Other widgets may lie between this one and the desktop, but not windows of programs. The
+    // limit is for the case when the order changes on the way.
+    let found = std::iter::successors(Some(above(desktop())), |window| Some(above(*window)))
+        .take(2000)
+        .take_while(|window| !window.is_null())
+        .find(|window| *window == widget || in_the_way(*window));
+    if found != Some(widget) {
+        change_order(widget, HWND_BOTTOM);
+    }
+}
+
+/// Another window hides the whole widget on the desktop.
+pub fn is_covered(window: &impl HasWindowHandle) -> bool {
+    if !ON_DESKTOP.load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: Windows checks the handles itself, and the structures live until the calls return.
+    unsafe {
+        let widget = handle(window);
+        let area = |window: HWND| {
+            let mut area = RECT::default();
+            GetWindowRect(window, &mut area);
+            area
+        };
+        let own = area(widget);
+        let hides = |window: HWND| {
+            // Windows of these kinds can be transparent.
+            let clear = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            if IsWindowVisible(window) == 0
+                || IsIconic(window) != 0
+                || GetWindowLongW(window, GWL_EXSTYLE) as u32 & clear != 0
+            {
+                return false;
+            }
+            let area = area(window);
+            if area.left > own.left
+                || area.top > own.top
+                || area.right < own.right
+                || area.bottom < own.bottom
+            {
+                return false;
+            }
+            // For example, a window on another virtual desktop is "visible" but not shown.
+            let mut cloaked = 0_u32;
+            DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of_val(&cloaked) as u32,
+            );
+            cloaked == 0
+        };
+        std::iter::successors(Some(GetWindow(widget, GW_HWNDPREV)), |window| {
+            Some(GetWindow(*window, GW_HWNDPREV))
+        })
+        .take(2000)
+        .take_while(|window| !window.is_null())
+        .any(hides)
+    }
 }
 
 /// How much of every pixel is covered by letters.

@@ -146,6 +146,7 @@ pub struct Settings {
     pub locked: bool,
     /// The mouse works with what is under the widget.
     pub click_through: bool,
+    /// Otherwise the widget lies on the desktop, under all windows.
     pub always_on_top: bool,
     /// Wireless headphones play later than the computer, so the picture can wait for them.
     pub delay_ms: u64,

@@ -1,6 +1,6 @@
 [package]
 name = "wavling"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "A small desktop widget that draws the music your computer is playing"
 repository = "https://github.com/wolfremmii/Wavling"

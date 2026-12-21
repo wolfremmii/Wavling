@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 (2026-12-21)
+
+- The widget lies on the desktop, under the windows of programs, and stays there after "Show desktop"
+  (Win+D). *Always on top* in the menu brings it to the front.
+- The widget is not on the taskbar and not in Alt+Tab. Its icon near the clock is always there.
+- It does not take the keyboard from another program when it starts.
+- It rests while another window hides it.
+
 ## 0.3.0 (2026-12-21)
 
 - Colors from the cover of the song that is playing.

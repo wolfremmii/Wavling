@@ -121,6 +121,10 @@ pub struct App {
     elapsed: f32,
 
     full_screen: bool,
+    /// When the widget last made sure that it can be seen on the desktop.
+    desktop_checked: Instant,
+    /// Another window hides the whole widget, so there is nobody to draw for.
+    covered: bool,
     /// The menu or the color dialog.
     menu_open: bool,
     display_kept_on: bool,
@@ -164,6 +168,8 @@ impl App {
             last_frame: Instant::now(),
             elapsed: 0.0,
             full_screen,
+            desktop_checked: Instant::now(),
+            covered: false,
             menu_open: false,
             display_kept_on: false,
             mouse: PhysicalPosition::new(0.0, 0.0),
@@ -199,6 +205,11 @@ impl App {
 
     fn is_moving(&self) -> bool {
         !self.analyzer.sound.is_silent() || self.scene.is_moving(&self.settings.look)
+    }
+
+    /// The settings window moves together with the widget.
+    fn can_be_seen(&self) -> bool {
+        !self.covered || self.panel.is_some()
     }
 
     fn draw(&mut self) {
@@ -317,6 +328,13 @@ impl App {
         {
             self.save();
         }
+        if let Some(screen) = &self.screen
+            && self.desktop_checked.elapsed() >= IDLE
+        {
+            self.desktop_checked = Instant::now();
+            windows::stay_on_desktop(&screen.window);
+            self.covered = windows::is_covered(&screen.window);
+        }
     }
 
     fn show_mouse(&mut self, visible: bool) {
@@ -415,10 +433,7 @@ impl App {
             Command::Delay(delay) => self.settings.delay_ms = delay,
             Command::AlwaysOnTop => {
                 self.settings.always_on_top = !self.settings.always_on_top;
-                if let Some(screen) = &self.screen {
-                    let level = level(self.settings.always_on_top);
-                    screen.window.set_window_level(level);
-                }
+                self.apply_layer();
             }
             Command::FullScreen => {
                 self.full_screen = !self.full_screen;
@@ -428,6 +443,12 @@ impl App {
                     screen.window.set_cursor(CursorIcon::Default);
                     screen.window.set_fullscreen(full_screen(self.full_screen));
                     screen.window.request_redraw();
+                }
+                self.apply_layer();
+                if let Some(screen) = &self.screen
+                    && self.full_screen
+                {
+                    screen.window.focus_window();
                 }
                 self.apply_click_through();
                 return;
@@ -442,6 +463,23 @@ impl App {
         }
         self.follow_songs();
         self.changed();
+    }
+
+    /// The widget is on the desktop, or on top of all windows. The full screen covers them too.
+    fn apply_layer(&self) {
+        let Some(screen) = &self.screen else { return };
+        let level = level(self.settings.always_on_top);
+        if self.on_desktop() {
+            screen.window.set_window_level(level);
+            windows::put_on_desktop(&screen.window, true);
+        } else {
+            windows::put_on_desktop(&screen.window, false);
+            screen.window.set_window_level(level);
+        }
+    }
+
+    fn on_desktop(&self) -> bool {
+        !self.settings.always_on_top && !self.full_screen
     }
 
     /// On the full screen there is nothing under the widget to click.
@@ -620,7 +658,6 @@ impl ApplicationHandler<News> for App {
         let attributes = Window::default_attributes()
             .with_title("Wavling")
             .with_window_icon(icon())
-            .with_taskbar_icon(icon())
             .with_class_name(WINDOW_CLASS)
             .with_position(PhysicalPosition::new(place.x, place.y))
             .with_inner_size(PhysicalSize::new(place.width, place.height))
@@ -631,6 +668,8 @@ impl ApplicationHandler<News> for App {
             .with_enabled_buttons(WindowButtons::CLOSE)
             .with_window_level(level(self.settings.always_on_top))
             .with_fullscreen(full_screen(self.full_screen))
+            // On the desktop it does not take the keyboard from the program that is used now.
+            .with_active(!self.on_desktop())
             // Shown after the first picture is ready.
             .with_visible(false);
         match Screen::open(event_loop, attributes) {
@@ -641,12 +680,18 @@ impl ApplicationHandler<News> for App {
                 return;
             }
         }
+        if let Some(screen) = &self.screen {
+            windows::make_widget(&screen.window);
+        }
         self.draw();
         if let Some(screen) = &self.screen {
             screen.window.set_visible(true);
-            screen.window.focus_window();
+            if !self.on_desktop() {
+                screen.window.focus_window();
+            }
             screen.window.request_redraw();
         }
+        self.apply_layer();
         self.apply_click_through();
         let proxy = self.proxy.clone();
         windows::show_tray_icon(move || {
@@ -663,6 +708,7 @@ impl ApplicationHandler<News> for App {
         self.look_after();
         if let Some(screen) = &self.screen
             && self.is_moving()
+            && self.can_be_seen()
             && screen.window.is_minimized() != Some(true)
         {
             screen.window.request_redraw();
@@ -693,6 +739,7 @@ impl ApplicationHandler<News> for App {
                 self.look_after();
                 if let Some(screen) = &self.screen
                     && self.is_moving()
+                    && self.can_be_seen()
                     && screen.window.is_minimized() != Some(true)
                 {
                     screen.window.request_redraw();

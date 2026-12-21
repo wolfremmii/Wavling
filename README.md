@@ -29,6 +29,8 @@ system, so it works with any player, browser or game.
 - **Settings with live previews.** Line thickness, sensitivity, speed and more, and every change is
   seen at once.
 - **Saved looks.** Keep up to six of them, give them names and switch with one key.
+- **Part of the desktop.** The widget lies on the wallpaper under your windows, without a button on the
+  taskbar. It can also stay on top of everything.
 - **Widget or full screen.** Double-click the card to fill the screen, and again to go back.
 - **No microphone.** Windows gives a copy of the sound that goes to your speakers or headphones.
   Nothing is recorded or sent anywhere. The song comes from Windows too, so no account is needed.
@@ -36,7 +38,8 @@ system, so it works with any player, browser or game.
 - **Any volume.** Quiet music fills the picture as well as loud music.
 - **Out of the way.** Lock the widget in place or let clicks go through it. The menu is always at the
   icon near the clock.
-- **Light.** The picture is drawn by the graphics card, and it rests while nothing plays.
+- **Light.** The picture is drawn by the graphics card, and it rests while nothing plays
+  or another window hides it.
 - **English and Russian.** The language is chosen by the regional format of Windows.
 
 ## Installation
@@ -54,8 +57,13 @@ Start Wavling and play some music. Drag the card to move it, and turn the mouse 
 its edge to change its size. Click it with the right button to open the menu; the icon near the clock
 opens the same menu. *Settings* in this menu has everything else.
 
+The widget is on the desktop, so other windows can cover it. Press Win+D to see it, or choose
+*Always on top* in the menu.
+
 Without a background the card appears while the mouse is over the widget, so you can see where to
 drag it.
+
+Click the widget first, then use the keys:
 
 | Key | Action |
 |---|---|
@@ -68,7 +76,7 @@ drag it.
 | B | Next background |
 | F11, F, Enter, double click | Full screen |
 | Esc | Leave the full screen |
-| T | Always on top |
+| T | On top of all windows, or back on the desktop |
 | L | Lock in place |
 
 The widget remembers its place, size and look.
