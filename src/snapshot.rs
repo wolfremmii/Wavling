@@ -12,8 +12,9 @@ use winit::window::{Window, WindowId};
 
 use crate::audio;
 use crate::screen::Screen;
+use crate::settings::Settings;
 use crate::spectrum::{Analyzer, WINDOW};
-use crate::visuals::{Canvas, Painter, Palette, Visual};
+use crate::visuals::{Background, Canvas, Painter};
 
 const RATE: u32 = 48_000;
 const FRAME: f32 = 1.0 / 60.0;
@@ -22,8 +23,7 @@ pub struct Snapshot {
     pub path: PathBuf,
     pub size: (u32, u32),
     pub time: f32,
-    pub visual: Visual,
-    pub palette: Palette,
+    pub settings: Settings,
     pub result: Result<(), Box<dyn Error>>,
 }
 
@@ -40,6 +40,13 @@ impl Snapshot {
         let attributes = Window::default_attributes().with_visible(false);
         let screen = Screen::open(event_loop, attributes)?;
         let (width, height) = self.size;
+        let small = width < 1200;
+        let background = if small {
+            self.settings.background
+        } else {
+            Background::Dark
+        };
+        let style = self.settings.style(background);
 
         // The picture depends on what happened before, so the music is played from the start.
         let mut analyzer = Analyzer::new();
@@ -50,12 +57,16 @@ impl Snapshot {
             audio::demo(&mut samples, RATE, f64::from(frame) * f64::from(FRAME));
             analyzer.update(&samples, RATE, FRAME);
             // The small widget is saved twice as large as it is, a wide screen is not.
-            let scale = if width < 1200 { 2.0 } else { 1.0 };
+            let scale = if small { 2.0 } else { 1.0 };
             canvas = Canvas::new(width as f32, height as f32, scale);
-            canvas.background(if width < 1200 { 16.0 * scale } else { 0.0 });
+            let corner = if small { 16.0 * scale } else { 0.0 };
+            canvas.background(corner, background.opacity());
+            if background == Background::Clear {
+                canvas.fill();
+            }
             painter.draw(
-                self.visual,
-                self.palette,
+                self.settings.visual,
+                &style,
                 &mut canvas,
                 &analyzer.sound,
                 FRAME,

@@ -25,7 +25,7 @@ use crate::app::App;
 use crate::locale::Language;
 use crate::settings::Settings;
 use crate::snapshot::Snapshot;
-use crate::visuals::{Palette, Visual};
+use crate::visuals::{Background, Growth, Palette, Rgb, Thickness, Visual};
 
 /// Draws the music that the computer is playing.
 #[derive(Parser)]
@@ -38,6 +38,22 @@ struct Options {
     /// Start with this color
     #[arg(long, value_enum)]
     palette: Option<Palette>,
+
+    /// Start with your own color, or two for a gradual change: "#ff8800" or "#ff8800,#0088ff"
+    #[arg(long, value_name = "COLORS", value_parser = colors, conflicts_with = "palette")]
+    color: Option<Colors>,
+
+    /// Start with this background
+    #[arg(long, value_enum)]
+    background: Option<Background>,
+
+    /// Start with lines of this thickness
+    #[arg(long, value_enum)]
+    thickness: Option<Thickness>,
+
+    /// Where the bars grow from
+    #[arg(long, value_enum)]
+    growth: Option<Growth>,
 
     /// Start on the full screen
     #[arg(long)]
@@ -60,6 +76,41 @@ struct Options {
     time: f32,
 }
 
+/// A separate type, because clap treats a list as an option that can be repeated.
+#[derive(Clone, Debug, PartialEq)]
+struct Colors(Vec<Rgb>);
+
+fn colors(text: &str) -> Result<Colors, String> {
+    let color = |text: &str| {
+        let digits = text.trim().trim_start_matches('#');
+        let number = u32::from_str_radix(digits, 16).ok()?;
+        let [_, red, green, blue] = number.to_be_bytes();
+        let valid = digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+        valid.then_some([red, green, blue])
+    };
+    text.split(',')
+        .map(color)
+        .collect::<Option<Vec<_>>>()
+        .filter(|colors| colors.len() <= 2)
+        .map(Colors)
+        .ok_or_else(|| "expected one or two colors such as #ff8800".to_owned())
+}
+
+impl Options {
+    /// What was asked for on the command line is more important than what was saved.
+    fn change(&self, settings: &mut Settings) {
+        settings.visual = self.visual.unwrap_or(settings.visual);
+        settings.palette = self.palette.unwrap_or(settings.palette);
+        if let Some(Colors(colors)) = &self.color {
+            settings.palette = Palette::Custom;
+            settings.custom_colors.clone_from(colors);
+        }
+        settings.background = self.background.unwrap_or(settings.background);
+        settings.thickness = self.thickness.unwrap_or(settings.thickness);
+        settings.growth = self.growth.unwrap_or(settings.growth);
+    }
+}
+
 fn main() -> ExitCode {
     windows::use_parent_console();
     let options = Options::parse();
@@ -78,13 +129,14 @@ fn main() -> ExitCode {
 }
 
 fn run(options: Options, text: &'static locale::Text) -> Result<(), Box<dyn Error>> {
-    if let Some(path) = options.snapshot {
+    if let Some(path) = &options.snapshot {
+        let mut settings = Settings::default();
+        options.change(&mut settings);
         let mut snapshot = Snapshot {
-            path,
+            path: path.clone(),
             size: options.size,
             time: options.time,
-            visual: options.visual.unwrap_or_default(),
-            palette: options.palette.unwrap_or_default(),
+            settings,
             result: Ok(()),
         };
         EventLoop::new()?.run_app(&mut snapshot)?;
@@ -94,11 +146,32 @@ fn run(options: Options, text: &'static locale::Text) -> Result<(), Box<dyn Erro
     windows::prefer_dark_menus();
     let path = settings::path();
     let mut settings = path.as_deref().map(Settings::load).unwrap_or_default();
-    settings.visual = options.visual.unwrap_or(settings.visual);
-    settings.palette = options.palette.unwrap_or(settings.palette);
+    options.change(&mut settings);
     let event_loop = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let mut app = App::new(text, settings, path, options.full_screen, proxy);
     event_loop.run_app(&mut app)?;
     app.failure.map_or(Ok(()), |failure| Err(failure.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_colors() {
+        assert_eq!(colors("#ff8800"), Ok(Colors(vec![[255, 136, 0]])));
+        let two = Colors(vec![[1, 2, 3], [171, 205, 239]]);
+        assert_eq!(colors("010203, #ABCDEF"), Ok(two));
+        for wrong in [
+            "",
+            "#fff",
+            "red",
+            "#ff88001",
+            "#111111,#222222,#333333",
+            "+f8800",
+        ] {
+            assert!(colors(wrong).is_err(), "{wrong}");
+        }
+    }
 }

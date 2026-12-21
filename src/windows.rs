@@ -1,28 +1,46 @@
 //! Small things that only Windows itself can do. All direct system calls are in this file.
 
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, FindWindowW,
-    GetCursorPos, HMENU, MB_ICONERROR, MB_SETFOREGROUND, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MessageBoxW, SPI_GETWORKAREA, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HMENU, IMAGE_ICON,
+    LWA_ALPHA, LoadImageW, MB_ICONERROR, MB_SETFOREGROUND, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
+    SPI_GETWORKAREA, SW_RESTORE, SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow,
+    SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::settings::Place;
+use crate::visuals::Rgb;
+
+/// `winresource` gives this number to the icon in the program.
+pub const ICON: u16 = 1;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -38,17 +56,13 @@ pub enum Item<T> {
     Line,
 }
 
-/// Shows a menu at the mouse and waits for the choice. The menu needs a window of the same thread,
-/// so in a background thread it does not stop the picture.
-pub fn choose_from_menu<T: Copy>(items: &[Item<T>]) -> Option<T> {
-    let mut actions = Vec::new();
-    // SAFETY: every handle is used only between its creation and its destruction, and every text
-    // lives until the call that copies it returns.
+/// Menus and dialogs need a window of the same thread. This one is never shown.
+fn with_owner<T>(action: impl FnOnce(HWND) -> T) -> T {
+    // SAFETY: the texts live until the call returns, and the window until the action is over.
     unsafe {
-        let class = wide("STATIC");
         let owner = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            class.as_ptr(),
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            wide("STATIC").as_ptr(),
             null(),
             WS_POPUP,
             0,
@@ -60,19 +74,225 @@ pub fn choose_from_menu<T: Copy>(items: &[Item<T>]) -> Option<T> {
             null_mut(),
             null(),
         );
+        // Without this a menu would stay open after a click somewhere else.
+        SetForegroundWindow(owner);
+        let result = action(owner);
+        DestroyWindow(owner);
+        result
+    }
+}
+
+/// Shows a menu at the mouse and waits for the choice. In a background thread it does not stop the
+/// picture.
+pub fn choose_from_menu<T: Copy>(items: &[Item<T>]) -> Option<T> {
+    let mut actions = Vec::new();
+    // SAFETY: every handle is used only between its creation and its destruction, and every text
+    // lives until the call that copies it returns.
+    let chosen = with_owner(|owner| unsafe {
         let menu = build(items, &mut actions);
         let mut mouse = POINT { x: 0, y: 0 };
         GetCursorPos(&mut mouse);
-        // Without this the menu would stay open after a click somewhere else.
-        SetForegroundWindow(owner);
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
         let chosen = TrackPopupMenu(menu, flags, mouse.x, mouse.y, 0, owner, null());
         // This destroys the groups inside too.
         DestroyMenu(menu);
-        DestroyWindow(owner);
-        // Numbers start from 1, because 0 means that nothing was chosen.
-        let index = usize::try_from(chosen).ok()?.checked_sub(1)?;
-        actions.get(index).copied()
+        chosen
+    });
+    // Numbers start from 1, because 0 means that nothing was chosen.
+    let index = usize::try_from(chosen).ok()?.checked_sub(1)?;
+    actions.get(index).copied()
+}
+
+/// Shows the color dialog of Windows and waits for the choice.
+pub fn choose_color(start: Rgb) -> Option<Rgb> {
+    // Windows keeps red in the lowest byte.
+    let [red, green, blue] = start;
+    let mut suggestions = [0x00ff_ffff; 16];
+    with_owner(|owner| {
+        let mut dialog = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: owner,
+            rgbResult: u32::from_le_bytes([red, green, blue, 0]),
+            lpCustColors: suggestions.as_mut_ptr(),
+            Flags: CC_ANYCOLOR | CC_FULLOPEN | CC_RGBINIT,
+            ..Default::default()
+        };
+        // SAFETY: the structure and the 16 suggestions live until the call returns.
+        let chosen = unsafe { ChooseColorW(&mut dialog) } != 0;
+        let [red, green, blue, _] = dialog.rgbResult.to_le_bytes();
+        chosen.then_some([red, green, blue])
+    })
+}
+
+/// What to do after a click on the icon near the clock.
+static TRAY_CLICK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static TRAY_WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+/// Explorer sends this message when it has started again and has lost all icons.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+
+/// Shows an icon near the clock. The clicks come from another thread.
+pub fn show_tray_icon(click: impl Fn() + Send + Sync + 'static) {
+    if TRAY_CLICK.set(Box::new(click)).is_err() {
+        return;
+    }
+    thread::spawn(|| {
+        let class = wide("WavlingTray");
+        // SAFETY: the texts live as long as the thread, `tray_message` has the right signature, and
+        // the message structure is written by Windows before it is read.
+        unsafe {
+            TASKBAR_CREATED.store(
+                RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                Ordering::Relaxed,
+            );
+            let module = GetModuleHandleW(null());
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(tray_message),
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            });
+            let window = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            );
+            if window.is_null() {
+                return;
+            }
+            TRAY_WINDOW.store(window, Ordering::Relaxed);
+            change_tray_icon(window, NIM_ADD);
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&message);
+            }
+        }
+    });
+}
+
+/// Without this the icon stays near the clock until the mouse touches it.
+pub fn hide_tray_icon() {
+    let window = TRAY_WINDOW.swap(null_mut(), Ordering::Relaxed);
+    if !window.is_null() {
+        change_tray_icon(window, NIM_DELETE);
+    }
+}
+
+fn change_tray_icon(window: HWND, action: u32) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY_MESSAGE,
+        ..Default::default()
+    };
+    for (to, from) in data.szTip.iter_mut().zip(wide("Wavling")) {
+        *to = from;
+    }
+    // SAFETY: the icon is a part of this program, and Windows copies the structure.
+    unsafe {
+        data.hIcon = LoadImageW(
+            GetModuleHandleW(null()),
+            ICON as usize as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            0,
+        );
+        Shell_NotifyIconW(action, &data);
+    }
+}
+
+unsafe extern "system" fn tray_message(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == TRAY_MESSAGE {
+        if matches!(lparam as u32, WM_LBUTTONUP | WM_RBUTTONUP)
+            && let Some(click) = TRAY_CLICK.get()
+        {
+            click();
+        }
+        return 0;
+    }
+    if message == TASKBAR_CREATED.load(Ordering::Relaxed) && message != 0 {
+        change_tray_icon(window, NIM_ADD);
+    }
+    // SAFETY: these are the values that Windows has just given.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// A window that lets clicks through is of a special kind, and Windows does not show it before its
+/// opacity is set.
+pub fn make_opaque(class: &str) {
+    // SAFETY: the text lives until the end, and Windows checks the handle itself.
+    unsafe {
+        let window = FindWindowW(wide(class).as_ptr(), null());
+        SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA);
+    }
+}
+
+/// The programs that Windows starts after the user signs in.
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn start_command() -> Option<String> {
+    Some(format!("\"{}\"", std::env::current_exe().ok()?.display()))
+}
+
+/// This copy of the program starts with Windows.
+pub fn starts_with_windows() -> bool {
+    let mut value = [0_u16; 1024];
+    let mut size = size_of_val(&value) as u32;
+    // SAFETY: the pointer and the size in bytes describe the same array.
+    let error = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide("Wavling").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let text = value.split(|unit| *unit == 0).next().unwrap_or_default();
+    error == 0
+        && start_command()
+            .is_some_and(|command| command.eq_ignore_ascii_case(&String::from_utf16_lossy(text)))
+}
+
+pub fn start_with_windows(enabled: bool) {
+    let Some(command) = start_command() else {
+        return;
+    };
+    let (key, name, value) = (wide(RUN_KEY), wide("Wavling"), wide(&command));
+    // SAFETY: the texts live until the calls return, and the size is in bytes with the final zero.
+    unsafe {
+        if enabled {
+            let size = size_of_val(&value[..]) as u32;
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                size,
+            );
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+        }
     }
 }
 

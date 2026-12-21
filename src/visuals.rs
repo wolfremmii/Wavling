@@ -18,6 +18,7 @@ const fn rgb(hex: u32) -> Color {
 }
 
 pub const BACKGROUND: Color = rgb(0x1c1c1e);
+const WHITE: Color = rgb(0xffffff);
 
 fn mix(from: Color, to: Color, part: f32) -> Color {
     let part = part.clamp(0.0, 1.0);
@@ -46,29 +47,187 @@ pub enum Palette {
     Sage,
     Rose,
     Sand,
+    Sky,
+    Lavender,
+    Coral,
+    Snow,
+    // These change from one side of the picture to the other.
+    Sunset,
+    Ocean,
+    Rainbow,
+    /// The colors that the user has chosen.
+    #[value(skip)]
+    Custom,
 }
 
 impl Palette {
-    pub const ALL: [Self; 4] = [Self::Mist, Self::Sage, Self::Rose, Self::Sand];
+    /// Without the custom one, which may be not chosen yet.
+    pub const ALL: [Self; 11] = [
+        Self::Mist,
+        Self::Sage,
+        Self::Rose,
+        Self::Sand,
+        Self::Sky,
+        Self::Lavender,
+        Self::Coral,
+        Self::Snow,
+        Self::Sunset,
+        Self::Ocean,
+        Self::Rainbow,
+    ];
 
-    fn tones(self) -> [Color; 3] {
-        match self {
-            Self::Mist => [rgb(0x465069), rgb(0x8090ad), rgb(0xcbd4e6)],
-            Self::Sage => [rgb(0x465a4e), rgb(0x86a893), rgb(0xd2e3d7)],
-            Self::Rose => [rgb(0x64465a), rgb(0xb0879c), rgb(0xecd5de)],
-            Self::Sand => [rgb(0x62543f), rgb(0xb39b7a), rgb(0xeee2cd)],
-        }
+    pub fn is_gradient(self) -> bool {
+        matches!(self, Self::Sunset | Self::Ocean | Self::Rainbow)
+    }
+}
+
+/// A color as people write it: red, green, blue.
+pub type Rgb = [u8; 3];
+
+/// Dark, middle and light tone of one color.
+type Tones = [Color; 3];
+
+/// The colors of a picture. More than one item means a gradual change from the first to the last.
+pub struct Colors {
+    stops: Vec<Tones>,
+    /// Makes dark tones lighter where there is no dark card behind them.
+    lift: f32,
+}
+
+impl Colors {
+    pub fn new(palette: Palette, custom: &[Rgb], background: Background) -> Self {
+        let soft = |middle: u32| {
+            let middle = rgb(middle);
+            [
+                mix(middle, BACKGROUND, 0.5),
+                middle,
+                mix(middle, WHITE, 0.62),
+            ]
+        };
+        let several = |middles: &[u32]| middles.iter().copied().map(soft).collect();
+        let stops = match palette {
+            Palette::Mist => vec![[rgb(0x465069), rgb(0x8090ad), rgb(0xcbd4e6)]],
+            Palette::Sage => vec![[rgb(0x465a4e), rgb(0x86a893), rgb(0xd2e3d7)]],
+            Palette::Rose => vec![[rgb(0x64465a), rgb(0xb0879c), rgb(0xecd5de)]],
+            Palette::Sand => vec![[rgb(0x62543f), rgb(0xb39b7a), rgb(0xeee2cd)]],
+            Palette::Sky => several(&[0x7aa7cc]),
+            Palette::Lavender => several(&[0x9d90c4]),
+            Palette::Coral => several(&[0xcc8a7a]),
+            Palette::Snow => several(&[0xb4b6bc]),
+            Palette::Sunset => several(&[0x8a7ab8, 0xc98a94, 0xd9a877]),
+            Palette::Ocean => several(&[0x6f8fc4, 0x6fb0b5, 0x86b894]),
+            Palette::Rainbow => {
+                several(&[0xc98585, 0xccab78, 0x8fb585, 0x74a9b8, 0x8c8cc4, 0xb585b0])
+            }
+            Palette::Custom if custom.is_empty() => {
+                return Self::new(Palette::Mist, &[], background);
+            }
+            // The brightest places have the chosen color itself.
+            Palette::Custom => custom
+                .iter()
+                .map(|color| {
+                    let color = color.map(|part| f32::from(part) / 255.0);
+                    [
+                        mix(color, BACKGROUND, 0.6),
+                        mix(color, BACKGROUND, 0.2),
+                        mix(color, WHITE, 0.12),
+                    ]
+                })
+                .collect(),
+        };
+        let lift = match background {
+            Background::Dark => 0.0,
+            Background::Glass => 0.15,
+            Background::Clear => 0.35,
+        };
+        Self { stops, lift }
     }
 
-    /// 0 is dark, 1 is light.
-    fn tone(self, part: f32) -> Color {
-        let [dark, middle, light] = self.tones();
+    /// The first color, for the start of a color dialog.
+    pub fn main(&self) -> Rgb {
+        self.stops[0][1].map(|part| (part * 255.0).round() as u8)
+    }
+
+    /// `part`: 0 is dark, 1 is light. `place`: 0 is the first color, 1 is the last one.
+    fn tone(&self, part: f32, place: f32) -> Color {
+        let last = self.stops.len() - 1;
+        let position = place.clamp(0.0, 1.0) * last as f32;
+        let stop = position as usize;
+        let [dark, middle, light]: Tones = std::array::from_fn(|tone| {
+            let next = self.stops[(stop + 1).min(last)][tone];
+            mix(self.stops[stop][tone], next, position.fract())
+        });
+        let part = self.lift + (1.0 - self.lift) * part;
         if part < 0.5 {
             mix(dark, middle, part * 2.0)
         } else {
             mix(middle, light, part * 2.0 - 1.0)
         }
     }
+}
+
+/// What is behind the picture in the widget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Background {
+    #[default]
+    Dark,
+    Glass,
+    Clear,
+}
+
+impl Background {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Glass, Self::Clear];
+
+    pub fn opacity(self) -> f32 {
+        match self {
+            Self::Dark => 1.0,
+            Self::Glass => 0.55,
+            Self::Clear => 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Thickness {
+    Thin,
+    #[default]
+    Normal,
+    Thick,
+}
+
+impl Thickness {
+    pub const ALL: [Self; 3] = [Self::Thin, Self::Normal, Self::Thick];
+
+    fn times(self) -> f32 {
+        match self {
+            Self::Thin => 0.55,
+            Self::Normal => 1.0,
+            Self::Thick => 1.9,
+        }
+    }
+}
+
+/// Where the bars grow from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Growth {
+    #[default]
+    Bottom,
+    Middle,
+    Top,
+}
+
+impl Growth {
+    pub const ALL: [Self; 3] = [Self::Bottom, Self::Middle, Self::Top];
+}
+
+/// How a picture looks, besides what it shows.
+pub struct Style {
+    pub colors: Colors,
+    pub thickness: Thickness,
+    pub growth: Growth,
 }
 
 /// The item after the current one, starting again after the last.
@@ -104,6 +263,8 @@ pub struct Canvas {
     unit: f32,
     /// How many times more small details fit in the window than in the usual widget.
     detail: f32,
+    /// Between the picture and the edges of the window, in units.
+    margin: f32,
 }
 
 impl Canvas {
@@ -115,6 +276,7 @@ impl Canvas {
             height,
             unit: scale * growth.max(0.1).sqrt(),
             detail: growth.sqrt().clamp(1.0, 2.5),
+            margin: 16.0,
         }
     }
 
@@ -155,16 +317,24 @@ impl Canvas {
     }
 
     /// The dark card behind the picture.
-    pub fn background(&mut self, corner: f32) {
+    pub fn background(&mut self, corner: f32, opacity: f32) {
+        if opacity == 0.0 {
+            return;
+        }
         self.shapes.push(Shape {
             center: self.middle(),
             axis: [1.0, 0.0],
             half: self.middle(),
             radius: corner,
             blur: 0.0,
-            from: with_opacity(BACKGROUND, 1.0),
-            to: with_opacity(BACKGROUND, 1.0),
+            from: with_opacity(BACKGROUND, opacity),
+            to: with_opacity(BACKGROUND, opacity),
         });
+    }
+
+    /// Without a card the picture can use almost the whole window.
+    pub fn fill(&mut self) {
+        self.margin = 4.0;
     }
 }
 
@@ -180,6 +350,8 @@ struct Particle {
     lifetime: f32,
     size: f32,
     tone: f32,
+    /// Which of the colors it has.
+    place: f32,
 }
 
 /// Draws the pictures and remembers what is moving in them.
@@ -218,20 +390,20 @@ impl Painter {
     pub fn draw(
         &mut self,
         visual: Visual,
-        palette: Palette,
+        style: &Style,
         canvas: &mut Canvas,
         sound: &Sound,
         elapsed: f32,
     ) {
         match visual {
-            Visual::Bars => bars(palette, canvas, sound),
-            Visual::Wave => self.wave(palette, canvas, sound, elapsed),
-            Visual::Circle => self.circle(palette, canvas, sound, elapsed),
-            Visual::Particles => self.particles(palette, canvas, sound, elapsed),
+            Visual::Bars => bars(style, canvas, sound),
+            Visual::Wave => self.wave(style, canvas, sound, elapsed),
+            Visual::Circle => self.circle(style, canvas, sound, elapsed),
+            Visual::Particles => self.particles(style, canvas, sound, elapsed),
         }
     }
 
-    fn wave(&mut self, palette: Palette, canvas: &mut Canvas, sound: &Sound, elapsed: f32) {
+    fn wave(&mut self, style: &Style, canvas: &mut Canvas, sound: &Sound, elapsed: f32) {
         const PARTS: [(f32, f32); 3] = [(0.0, 0.3), (0.3, 0.62), (0.62, 1.0)];
         for (wave, (from, to)) in self.waves.iter_mut().zip(PARTS) {
             *wave = approach(*wave, sound.average(from, to), elapsed, 0.09);
@@ -242,7 +414,7 @@ impl Painter {
         self.phase += elapsed * (0.9 + 2.4 * sound.level);
 
         let unit = canvas.unit;
-        let margin = 16.0 * unit;
+        let margin = canvas.margin * unit;
         let width = canvas.width - 2.0 * margin;
         let height = (canvas.height / 2.0 - margin).min(width * 0.24);
         let steps = (width / (3.0 * unit)).clamp(24.0, 320.0) as usize;
@@ -257,7 +429,8 @@ impl Painter {
                     + 0.22 * high * (TAU * 5.3 * x - 2.1 * phase).sin();
                 // Both ends of the line stay in place.
                 let grip = (PI * x).sin().max(0.0).powf(0.8);
-                let y = canvas.height / 2.0 + height * grip * sway * 1.25 * (1.0 - 0.2 * depth);
+                let sway = within_one(sway * 1.25 * (1.0 - 0.2 * depth));
+                let y = canvas.height / 2.0 + height * grip * sway;
                 [margin + width * x, y]
             };
             let points: Vec<_> = (0..=steps).map(point).collect();
@@ -265,26 +438,32 @@ impl Painter {
             for (step, pair) in points.windows(2).enumerate() {
                 // The line is brighter in the middle.
                 let glow = |step: usize| (PI * step as f32 / steps as f32).sin().max(0.0);
-                let color = |step| palette.tone(tone * (0.45 + 0.55 * glow(step)));
-                let thickness = (2.6 - 0.5 * depth) * unit;
+                let color = |step: usize| {
+                    let place = step as f32 / steps as f32;
+                    style.colors.tone(tone * (0.45 + 0.55 * glow(step)), place)
+                };
+                let thickness = (2.6 - 0.5 * depth) * unit * style.thickness.times();
                 canvas.line(pair[0], pair[1], thickness, color(step), color(step + 1));
             }
         }
     }
 
-    fn circle(&mut self, palette: Palette, canvas: &mut Canvas, sound: &Sound, elapsed: f32) {
+    fn circle(&mut self, style: &Style, canvas: &mut Canvas, sound: &Sound, elapsed: f32) {
         self.turn = (self.turn + elapsed * 0.35 * sound.level) % TAU;
         let unit = canvas.unit;
         let middle = canvas.middle();
-        let outside = canvas.width.min(canvas.height) / 2.0 - 10.0 * unit;
+        let outside = canvas.width.min(canvas.height) / 2.0 - 0.625 * canvas.margin * unit;
         let radius = outside * 0.5 * (1.0 + 0.07 * sound.pulse);
         let longest = outside - outside * 0.5 * 1.07;
 
+        let thickness = 2.4 * unit * style.thickness.times();
+        let step = 2.2 * unit + thickness;
         // The left half mirrors the right one, so the lowest and the highest tones never meet.
-        let half = ((PI * radius / (4.6 * unit)) as usize).clamp(18, 90);
+        let half = ((PI * radius / step) as usize).clamp(14, 130);
         let glow = 0.10 + 0.25 * sound.pulse;
         let core = radius * (0.32 + 0.3 * sound.average(0.0, 0.25));
-        canvas.dot(middle, core, palette.tone(0.4), glow, radius * 0.5);
+        let color = style.colors.tone(0.4, 0.0);
+        canvas.dot(middle, core, color, glow, radius * 0.5);
         for ray in 0..half * 2 {
             let step = if ray < half { ray } else { half * 2 - 1 - ray };
             let value = sound.loudest(step as f32 / half as f32, (step + 1) as f32 / half as f32);
@@ -297,18 +476,14 @@ impl Painter {
                 ]
             };
             let end = radius + longest * value;
-            let color = palette.tone(0.25 + 0.75 * value);
-            canvas.line(
-                at(radius),
-                at(end),
-                2.4 * unit,
-                palette.tone(0.3 + 0.2 * value),
-                color,
-            );
+            let place = step as f32 / (half - 1) as f32;
+            let from = style.colors.tone(0.3 + 0.2 * value, place);
+            let to = style.colors.tone(0.25 + 0.75 * value, place);
+            canvas.line(at(radius), at(end), thickness, from, to);
         }
     }
 
-    fn particles(&mut self, palette: Palette, canvas: &mut Canvas, sound: &Sound, elapsed: f32) {
+    fn particles(&mut self, style: &Style, canvas: &mut Canvas, sound: &Sound, elapsed: f32) {
         self.spawn += elapsed * 70.0 * sound.level * canvas.detail;
         let burst = if sound.beat {
             26.0 * canvas.detail
@@ -330,6 +505,7 @@ impl Painter {
                 lifetime: 1.4 + 1.8 * self.chance(),
                 size: 0.9 + 2.0 * self.chance() * self.chance(),
                 tone: 0.3 + 0.7 * self.chance(),
+                place: self.chance(),
             };
             self.particles.push(particle);
         }
@@ -349,22 +525,29 @@ impl Painter {
         let middle = canvas.middle();
         let side = canvas.width.min(canvas.height) / 2.0;
         let core = side * (0.1 + 0.16 * sound.average(0.0, 0.25) + 0.05 * sound.pulse);
-        canvas.dot(middle, core, palette.tone(0.35), 0.35, core * 0.9);
-        canvas.dot(middle, core * 0.45, palette.tone(0.8), 0.9, core * 0.2);
+        canvas.dot(middle, core, style.colors.tone(0.35, 0.0), 0.35, core * 0.9);
+        canvas.dot(
+            middle,
+            core * 0.45,
+            style.colors.tone(0.8, 0.0),
+            0.9,
+            core * 0.2,
+        );
         for particle in &self.particles {
             let [x, y] = particle.position;
             // A soft start, a slow end, and nothing is cut off at the edge.
             let appear = (particle.age / 0.2).min(1.0);
             let fade = 1.0 - particle.age / particle.lifetime;
             let border = ((1.0 - x.abs().max(y.abs())) / 0.2).min(1.0);
-            let radius = particle.size * unit * canvas.detail.sqrt();
+            let radius =
+                particle.size * unit * canvas.detail.sqrt() * style.thickness.times().sqrt();
             canvas.dot(
                 [
                     middle[0] + (middle[0] - radius) * x,
                     middle[1] + (middle[1] - radius) * y,
                 ],
                 radius,
-                palette.tone(particle.tone),
+                style.colors.tone(particle.tone, particle.place),
                 appear * fade * border,
                 0.0,
             );
@@ -380,27 +563,40 @@ impl Painter {
     }
 }
 
-fn bars(palette: Palette, canvas: &mut Canvas, sound: &Sound) {
+/// Leaves small numbers almost the same and keeps large ones between -1 and 1.
+fn within_one(value: f32) -> f32 {
+    value / (1.0 + value.powi(4)).powf(0.25)
+}
+
+fn bars(style: &Style, canvas: &mut Canvas, sound: &Sound) {
     let unit = canvas.unit;
-    let margin = 16.0 * unit;
-    let width = 4.6 * unit;
-    let step = 8.0 * unit;
+    let margin = canvas.margin * unit;
+    let width = 4.6 * unit * style.thickness.times();
+    let step = width + 3.4 * unit * style.thickness.times().sqrt();
     let room = canvas.width - 2.0 * margin;
     let count = (((room - width) / step) as usize + 1).clamp(4, crate::spectrum::BANDS);
-    let height = (canvas.height - 2.0 * margin).min(room * 0.42);
-    let bottom = (canvas.height + height) / 2.0 - width / 2.0;
+    // With a card the bars keep a pleasant shape, without it they use all the room.
+    let tallest = if canvas.margin < 16.0 { 1.0 } else { 0.42 };
+    let height = (canvas.height - 2.0 * margin).min(room * tallest);
+    // Round ends stick out of the line by half of its width.
+    let reach = (height - width) / 2.0;
+    let middle = canvas.height / 2.0;
     let left = (canvas.width - (count - 1) as f32 * step) / 2.0;
     for bar in 0..count {
         let value = sound.loudest(bar as f32 / count as f32, (bar + 1) as f32 / count as f32);
         let x = left + bar as f32 * step;
-        let top = bottom - (height - width) * value;
-        canvas.line(
-            [x, bottom],
-            [x, top],
-            width,
-            palette.tone(0.12),
-            palette.tone(0.12 + 0.78 * value),
-        );
+        let place = bar as f32 / (count - 1) as f32;
+        let dark = style.colors.tone(0.12, place);
+        let light = style.colors.tone(0.12 + 0.78 * value, place);
+        let mut grow = |from: f32, to: f32| canvas.line([x, from], [x, to], width, dark, light);
+        match style.growth {
+            Growth::Bottom => grow(middle + reach, middle + reach - 2.0 * reach * value),
+            Growth::Top => grow(middle - reach, middle - reach + 2.0 * reach * value),
+            Growth::Middle => {
+                grow(middle, middle - reach * value);
+                grow(middle, middle + reach * value);
+            }
+        }
     }
 }
 
@@ -425,12 +621,31 @@ mod tests {
             })
             .collect()
     }
+
+    fn style(palette: Palette, thickness: Thickness, growth: Growth) -> Style {
+        Style {
+            colors: Colors::new(palette, &[], Background::Dark),
+            thickness,
+            growth,
+        }
+    }
+
     #[test]
     fn pictures_stay_inside_the_window_and_come_to_rest() {
         let concert = concert();
         assert!(concert[200].level > 0.1);
         assert!(concert[479].is_silent());
-        for visual in Visual::ALL {
+        // Every look is shown once, and not with every other one.
+        let looks = [
+            (Thickness::Normal, Growth::Bottom, false),
+            (Thickness::Thin, Growth::Middle, true),
+            (Thickness::Thick, Growth::Top, true),
+        ];
+        for (visual, (thickness, growth, fill)) in Visual::ALL
+            .into_iter()
+            .flat_map(|visual| looks.map(|look| (visual, look)))
+        {
+            let style = style(Palette::Mist, thickness, growth);
             for size in [
                 (450.0, 187.5),
                 (200.0, 100.0),
@@ -440,7 +655,10 @@ mod tests {
                 let mut painter = Painter::new();
                 for sound in &concert {
                     let mut canvas = Canvas::new(size.0, size.1, 1.25);
-                    painter.draw(visual, Palette::Mist, &mut canvas, sound, 1.0 / 60.0);
+                    if fill {
+                        canvas.fill();
+                    }
+                    painter.draw(visual, &style, &mut canvas, sound, 1.0 / 60.0);
                     assert!((1..2000).contains(&canvas.shapes.len()));
                     for shape in &canvas.shapes {
                         let reach = [0, 1].map(|side| {
@@ -458,6 +676,28 @@ mod tests {
                 assert!(!painter.is_moving(visual), "{visual:?}");
             }
         }
+    }
+
+    #[test]
+    fn colors_change_along_the_picture() {
+        let near = |a: Color, b: Color| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        let plain = Colors::new(Palette::Mist, &[], Background::Dark);
+        assert!(near(plain.tone(0.5, 0.0), plain.tone(0.5, 1.0)));
+        assert_eq!(plain.main(), [0x80, 0x90, 0xad]);
+
+        let two = [[255, 0, 0], [0, 0, 255]];
+        let colors = Colors::new(Palette::Custom, &two, Background::Dark);
+        let [red, _, blue] = colors.tone(1.0, 0.0);
+        assert!(red > 0.95 && blue < 0.2);
+        let [red, _, blue] = colors.tone(1.0, 1.0);
+        assert!(red < 0.2 && blue > 0.95);
+        let [red, _, blue] = colors.tone(1.0, 0.5);
+        assert!((red - blue).abs() < 0.01);
+
+        // Nothing is chosen yet, and dark tones are lighter without a card.
+        let clear = Colors::new(Palette::Custom, &[], Background::Clear);
+        assert!(clear.tone(0.0, 0.0)[0] > plain.tone(0.0, 0.0)[0] + 0.05);
+        assert!(near(clear.tone(1.0, 0.0), plain.tone(1.0, 0.0)));
     }
 
     #[test]

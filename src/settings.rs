@@ -6,16 +6,48 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::visuals::{Palette, Visual};
+use crate::visuals::{Background, Colors, Growth, Palette, Rgb, Style, Thickness, Visual};
 
 /// Longer delays do not fit into the recorded second of sound.
 pub const DELAYS: [u64; 5] = [0, 100, 200, 300, 400];
+
+/// How quickly the picture follows the sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Motion {
+    Calm,
+    #[default]
+    Normal,
+    Sharp,
+}
+
+impl Motion {
+    pub const ALL: [Self; 3] = [Self::Calm, Self::Normal, Self::Sharp];
+
+    pub fn smoothness(self) -> f32 {
+        match self {
+            Self::Calm => 2.4,
+            Self::Normal => 1.0,
+            Self::Sharp => 0.45,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub visual: Visual,
     pub palette: Palette,
+    /// One or two colors chosen by the user, or nothing yet.
+    pub custom_colors: Vec<Rgb>,
+    pub background: Background,
+    pub thickness: Thickness,
+    pub growth: Growth,
+    pub motion: Motion,
+    /// The mouse does not move the widget and does not change its size.
+    pub locked: bool,
+    /// The mouse works with what is under the widget.
+    pub click_through: bool,
     pub always_on_top: bool,
     /// Wireless headphones play later than the computer, so the picture can wait for them.
     pub delay_ms: u64,
@@ -55,7 +87,27 @@ impl Settings {
             .and_then(|text| serde_json::from_slice(&text).ok())
             .unwrap_or_default();
         settings.delay_ms = settings.delay_ms.min(DELAYS[DELAYS.len() - 1]);
+        settings.custom_colors.truncate(2);
         settings
+    }
+
+    /// The look on the given background. On the full screen it is always dark.
+    pub fn style(&self, background: Background) -> Style {
+        Style {
+            colors: Colors::new(self.palette, &self.custom_colors, background),
+            thickness: self.thickness,
+            growth: self.growth,
+        }
+    }
+
+    /// Brings back the usual look. The place and the behavior of the widget stay.
+    pub fn reset_look(&mut self) {
+        let usual = Self::default();
+        self.palette = usual.palette;
+        self.background = usual.background;
+        self.thickness = usual.thickness;
+        self.growth = usual.growth;
+        self.motion = usual.motion;
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -81,7 +133,14 @@ mod tests {
 
         let settings = Settings {
             visual: Visual::Circle,
-            palette: Palette::Rose,
+            palette: Palette::Custom,
+            custom_colors: vec![[255, 128, 0], [1, 2, 3]],
+            background: Background::Clear,
+            thickness: Thickness::Thick,
+            growth: Growth::Middle,
+            motion: Motion::Calm,
+            locked: true,
+            click_through: true,
             always_on_top: true,
             delay_ms: 200,
             place: Some(Place {
@@ -93,6 +152,11 @@ mod tests {
         };
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path), settings);
+
+        let mut usual = settings.clone();
+        usual.reset_look();
+        assert_eq!(usual.background, Background::Dark);
+        assert_eq!((usual.place, usual.locked), (settings.place, true));
 
         fs::write(
             &path,

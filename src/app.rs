@@ -6,20 +6,22 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, StartCause, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::windows::WindowAttributesExtWindows;
+use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
 use winit::window::{
-    CursorIcon, Fullscreen, ResizeDirection, Window, WindowButtons, WindowId, WindowLevel,
+    CursorIcon, Fullscreen, Icon, ResizeDirection, Window, WindowButtons, WindowId, WindowLevel,
 };
 
 use crate::audio::Capture;
 use crate::locale::Text;
 use crate::screen::Screen;
-use crate::settings::{DELAYS, Place, Settings};
+use crate::settings::{DELAYS, Motion, Place, Settings};
 use crate::spectrum::{Analyzer, WINDOW};
-use crate::visuals::{Canvas, Painter, Palette, Visual, next};
+use crate::visuals::{Background, Canvas, Growth, Painter, Palette, Rgb, Thickness, Visual, next};
 use crate::windows::{self, Item};
 
 /// The name that Windows knows this kind of window by.
@@ -34,6 +36,10 @@ const MARGIN: f64 = 24.0;
 const EDGE: f64 = 7.0;
 /// A smaller movement of the mouse is still a click.
 const CLICK: f64 = 4.0;
+/// One step of the mouse wheel makes the widget this many times larger.
+const WHEEL_STEP: f64 = 1.08;
+/// A widget without a background shows its card while the mouse is over it.
+const CARD_UNDER_MOUSE: f32 = 0.45;
 
 /// How often the widget listens while nothing plays.
 const IDLE: Duration = Duration::from_millis(100);
@@ -47,14 +53,33 @@ const SAVE_AFTER: Duration = Duration::from_secs(1);
 pub enum Command {
     Show(Visual),
     Paint(Palette),
+    /// Opens the color dialog for the only color or for the second one.
+    PickColor {
+        second: bool,
+    },
+    Put(Background),
+    Thickness(Thickness),
+    Growth(Growth),
+    Motion(Motion),
+    ResetLook,
+    Lock,
+    ClickThrough,
+    StartWithWindows(bool),
     Delay(u64),
     FullScreen,
     AlwaysOnTop,
     Close,
 }
 
-/// The menu has closed, with a choice or without.
-pub struct MenuClosed(Option<Command>);
+/// News from the other threads.
+pub enum News {
+    /// The menu has closed, with a choice or without.
+    MenuClosed(Option<Command>),
+    /// The color dialog has closed.
+    ColorChosen { color: Option<Rgb>, second: bool },
+    /// The icon near the clock was clicked.
+    TrayClicked,
+}
 
 struct Press {
     position: PhysicalPosition<f64>,
@@ -66,7 +91,7 @@ pub struct App {
     settings: Settings,
     settings_path: Option<PathBuf>,
     unsaved_since: Option<Instant>,
-    proxy: EventLoopProxy<MenuClosed>,
+    proxy: EventLoopProxy<News>,
 
     screen: Option<Screen>,
     pub failure: Option<String>,
@@ -77,11 +102,13 @@ pub struct App {
     last_frame: Instant,
 
     full_screen: bool,
+    /// The menu or the color dialog.
     menu_open: bool,
     display_kept_on: bool,
     mouse: PhysicalPosition<f64>,
     mouse_moved: Instant,
     mouse_hidden: bool,
+    mouse_inside: bool,
     /// The button is down, and it may become a click or a movement of the widget.
     press: Option<Press>,
     last_click: Option<Press>,
@@ -93,7 +120,7 @@ impl App {
         settings: Settings,
         settings_path: Option<PathBuf>,
         full_screen: bool,
-        proxy: EventLoopProxy<MenuClosed>,
+        proxy: EventLoopProxy<News>,
     ) -> Self {
         Self {
             text,
@@ -114,6 +141,7 @@ impl App {
             mouse: PhysicalPosition::new(0.0, 0.0),
             mouse_moved: Instant::now(),
             mouse_hidden: false,
+            mouse_inside: false,
             press: None,
             last_click: None,
         }
@@ -127,6 +155,7 @@ impl App {
         self.last_frame = now;
         let delay = Duration::from_millis(self.settings.delay_ms);
         let rate = self.capture.read(&mut self.samples, delay);
+        self.analyzer.smoothness = self.settings.motion.smoothness();
         self.analyzer.update(&self.samples, rate, elapsed);
         elapsed
     }
@@ -147,14 +176,24 @@ impl App {
         }
         let scale = screen.window.scale_factor() as f32;
         let mut canvas = Canvas::new(size.width as f32, size.height as f32, scale);
-        canvas.background(if self.full_screen {
-            0.0
+        let background = if self.full_screen {
+            canvas.background(0.0, 1.0);
+            Background::Dark
         } else {
-            CORNER as f32 * scale
-        });
+            let background = self.settings.background;
+            let mut opacity = background.opacity();
+            if self.mouse_inside && !self.settings.locked {
+                opacity = opacity.max(CARD_UNDER_MOUSE);
+            }
+            canvas.background(CORNER as f32 * scale, opacity);
+            if background == Background::Clear {
+                canvas.fill();
+            }
+            background
+        };
         self.painter.draw(
             self.settings.visual,
-            self.settings.palette,
+            &self.settings.style(background),
             &mut canvas,
             &self.analyzer.sound,
             elapsed,
@@ -230,6 +269,29 @@ impl App {
         match command {
             Command::Show(visual) => self.settings.visual = visual,
             Command::Paint(palette) => self.settings.palette = palette,
+            Command::PickColor { second } => {
+                self.pick_color(second);
+                return;
+            }
+            Command::Put(background) => self.settings.background = background,
+            Command::Thickness(thickness) => self.settings.thickness = thickness,
+            Command::Growth(growth) => self.settings.growth = growth,
+            Command::Motion(motion) => self.settings.motion = motion,
+            Command::ResetLook => self.settings.reset_look(),
+            Command::Lock => {
+                self.settings.locked = !self.settings.locked;
+                if let Some(screen) = &self.screen {
+                    screen.window.set_cursor(CursorIcon::Default);
+                }
+            }
+            Command::ClickThrough => {
+                self.settings.click_through = !self.settings.click_through;
+                self.apply_click_through();
+            }
+            Command::StartWithWindows(enabled) => {
+                windows::start_with_windows(enabled);
+                return;
+            }
             Command::Delay(delay) => self.settings.delay_ms = delay,
             Command::AlwaysOnTop => {
                 self.settings.always_on_top = !self.settings.always_on_top;
@@ -247,6 +309,7 @@ impl App {
                     screen.window.set_fullscreen(full_screen(self.full_screen));
                     screen.window.request_redraw();
                 }
+                self.apply_click_through();
                 return;
             }
             Command::Close => {
@@ -255,6 +318,73 @@ impl App {
             }
         }
         self.changed();
+    }
+
+    /// On the full screen there is nothing under the widget to click.
+    fn apply_click_through(&mut self) {
+        let through = self.settings.click_through && !self.full_screen;
+        if let Some(screen) = &self.screen {
+            let _ = screen.window.set_cursor_hittest(!through);
+        }
+        if through {
+            self.mouse_inside = false;
+            windows::make_opaque(WINDOW_CLASS);
+        }
+    }
+
+    fn pick_color(&mut self, second: bool) {
+        if self.menu_open {
+            return;
+        }
+        self.menu_open = true;
+        let start = match (&self.settings.custom_colors[..], second) {
+            ([_, color], true) | ([color, ..], false) => *color,
+            _ => self.settings.style(Background::Dark).colors.main(),
+        };
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let color = windows::choose_color(start);
+            let _ = proxy.send_event(News::ColorChosen { color, second });
+        });
+    }
+
+    fn use_color(&mut self, color: Rgb, second: bool) {
+        if second {
+            // The second color joins the one that is on the screen now.
+            let first = match self.settings.custom_colors.first() {
+                Some(first) if self.settings.palette == Palette::Custom => *first,
+                _ => self.settings.style(Background::Dark).colors.main(),
+            };
+            self.settings.custom_colors = vec![first, color];
+        } else {
+            self.settings.custom_colors = vec![color];
+        }
+        self.settings.palette = Palette::Custom;
+        self.changed();
+    }
+
+    /// The wheel changes the size and keeps the middle in place.
+    fn turn_wheel(&mut self, steps: f64) {
+        let Some(screen) = &self.screen else { return };
+        if self.full_screen || self.settings.locked {
+            return;
+        }
+        let window = &screen.window;
+        let (Ok(position), Some(monitor)) = (window.outer_position(), window.current_monitor())
+        else {
+            return;
+        };
+        let old = window.inner_size();
+        let smallest = SMALLEST.to_physical(window.scale_factor());
+        let new = scaled(old, WHEEL_STEP.powf(steps), smallest, monitor.size());
+        if new != old {
+            let shift = |old: u32, new: u32| (i64::from(old) - i64::from(new)) as i32 / 2;
+            window.set_outer_position(PhysicalPosition::new(
+                position.x + shift(old.width, new.width),
+                position.y + shift(old.height, new.height),
+            ));
+            let _ = window.request_inner_size(new);
+        }
     }
 
     fn press_key(&mut self, key: &KeyEvent, event_loop: &ActiveEventLoop) {
@@ -281,18 +411,23 @@ impl App {
         self.menu_open = true;
         self.press = None;
         self.show_mouse(true);
-        let items = menu(self.text, &self.settings, self.full_screen);
+        let items = menu(
+            self.text,
+            &self.settings,
+            self.full_screen,
+            windows::starts_with_windows(),
+        );
         let proxy = self.proxy.clone();
         // The picture keeps moving, because the menu waits in its own thread.
         thread::spawn(move || {
             // The other side is gone only when the program is closing.
-            let _ = proxy.send_event(MenuClosed(windows::choose_from_menu(&items)));
+            let _ = proxy.send_event(News::MenuClosed(windows::choose_from_menu(&items)));
         });
     }
 
     fn edge_under_mouse(&self) -> Option<ResizeDirection> {
         let window = &self.screen.as_ref()?.window;
-        if self.full_screen {
+        if self.full_screen || self.settings.locked {
             return None;
         }
         edge(
@@ -315,6 +450,7 @@ impl App {
         let window = &screen.window;
         if let Some(press) = &self.press {
             if !self.full_screen
+                && !self.settings.locked
                 && distance(press.position, position) > CLICK * window.scale_factor()
             {
                 self.press = None;
@@ -353,7 +489,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler<MenuClosed> for App {
+impl ApplicationHandler<News> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.screen.is_some() {
             return;
@@ -361,6 +497,8 @@ impl ApplicationHandler<MenuClosed> for App {
         let place = first_place(event_loop, self.settings.place);
         let attributes = Window::default_attributes()
             .with_title("Wavling")
+            .with_window_icon(icon())
+            .with_taskbar_icon(icon())
             .with_class_name(WINDOW_CLASS)
             .with_position(PhysicalPosition::new(place.x, place.y))
             .with_inner_size(PhysicalSize::new(place.width, place.height))
@@ -387,6 +525,11 @@ impl ApplicationHandler<MenuClosed> for App {
             screen.window.focus_window();
             screen.window.request_redraw();
         }
+        self.apply_click_through();
+        let proxy = self.proxy.clone();
+        windows::show_tray_icon(move || {
+            let _ = proxy.send_event(News::TrayClicked);
+        });
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -427,6 +570,16 @@ impl ApplicationHandler<MenuClosed> for App {
             }
             WindowEvent::Moved(_) => self.remember_place(),
             WindowEvent::CursorMoved { position, .. } => self.move_mouse(position),
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
+                self.mouse_inside = matches!(event, WindowEvent::CursorEntered { .. });
+                if let Some(screen) = &self.screen {
+                    screen.window.request_redraw();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.turn_wheel(match delta {
+                MouseScrollDelta::LineDelta(_, lines) => lines.into(),
+                MouseScrollDelta::PixelDelta(pixels) => pixels.y / 50.0,
+            }),
             WindowEvent::MouseInput { state, button, .. } => match (button, state) {
                 (MouseButton::Left, ElementState::Pressed) => self.press_button(event_loop),
                 (MouseButton::Left, ElementState::Released) => self.last_click = self.press.take(),
@@ -439,23 +592,39 @@ impl ApplicationHandler<MenuClosed> for App {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, MenuClosed(command): MenuClosed) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, news: News) {
+        if matches!(news, News::TrayClicked) {
+            self.open_menu();
+            return;
+        }
         self.menu_open = false;
         self.mouse_moved = Instant::now();
-        if let Some(command) = command {
-            // The menu has taken the keyboard.
-            if let Some(screen) = &self.screen {
-                screen.window.focus_window();
-            }
-            self.run(command, event_loop);
+        // The menu has taken the keyboard.
+        if let (Some(screen), News::MenuClosed(Some(_)) | News::ColorChosen { .. }) =
+            (&self.screen, &news)
+        {
+            screen.window.focus_window();
+        }
+        match news {
+            News::MenuClosed(Some(command)) => self.run(command, event_loop),
+            News::ColorChosen {
+                color: Some(color),
+                second,
+            } => self.use_color(color, second),
+            _ => {}
         }
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        windows::hide_tray_icon();
         if self.unsaved_since.is_some() {
             self.save();
         }
     }
+}
+
+fn icon() -> Option<Icon> {
+    Icon::from_resource(windows::ICON, None).ok()
 }
 
 fn level(always_on_top: bool) -> WindowLevel {
@@ -472,6 +641,23 @@ fn full_screen(enabled: bool) -> Option<Fullscreen> {
 
 fn distance(a: PhysicalPosition<f64>, b: PhysicalPosition<f64>) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
+}
+
+/// Another size with the same proportions, not smaller and not larger than allowed.
+fn scaled(
+    size: PhysicalSize<u32>,
+    times: f64,
+    smallest: PhysicalSize<f64>,
+    largest: PhysicalSize<u32>,
+) -> PhysicalSize<u32> {
+    let (width, height) = (f64::from(size.width), f64::from(size.height));
+    let least = (smallest.width / width).max(smallest.height / height);
+    let most = (f64::from(largest.width) / width).min(f64::from(largest.height) / height);
+    let times = times.min(most).max(least);
+    PhysicalSize::new(
+        (width * times).round() as u32,
+        (height * times).round() as u32,
+    )
 }
 
 /// The place from the last time, or the bottom right corner if that monitor is gone.
@@ -553,42 +739,100 @@ fn command_for(
     match key {
         KeyCode::Space | KeyCode::ArrowRight => step(1),
         KeyCode::ArrowLeft => step(-1),
-        KeyCode::KeyC => Some(Command::Paint(next(&Palette::ALL, settings.palette, 1))),
+        KeyCode::KeyC => {
+            let mut all = Palette::ALL.to_vec();
+            if !settings.custom_colors.is_empty() {
+                all.push(Palette::Custom);
+            }
+            Some(Command::Paint(next(&all, settings.palette, 1)))
+        }
+        KeyCode::Digit1 => Some(Command::Show(Visual::Bars)),
+        KeyCode::Digit2 => Some(Command::Show(Visual::Wave)),
+        KeyCode::Digit3 => Some(Command::Show(Visual::Circle)),
+        KeyCode::Digit4 => Some(Command::Show(Visual::Particles)),
         // Holding these keys would switch back and forth.
         _ if repeat => None,
         KeyCode::KeyF | KeyCode::F11 | KeyCode::Enter => Some(Command::FullScreen),
         KeyCode::Escape if full_screen => Some(Command::FullScreen),
         KeyCode::KeyT => Some(Command::AlwaysOnTop),
+        KeyCode::KeyB => {
+            let background = next(&Background::ALL, settings.background, 1);
+            Some(Command::Put(background))
+        }
+        KeyCode::KeyL => Some(Command::Lock),
         _ => None,
     }
 }
 
-fn menu(text: &Text, settings: &Settings, full_screen: bool) -> Vec<Item<Command>> {
-    let choice = |label: &str, checked, action| Item::Choice {
-        label: label.to_owned(),
-        checked,
-        action,
-    };
+fn menu(
+    text: &Text,
+    settings: &Settings,
+    full_screen: bool,
+    starts_with_windows: bool,
+) -> Vec<Item<Command>> {
     let mut items: Vec<_> = Visual::ALL
         .iter()
-        .map(|visual| {
-            choice(
-                text.visual(*visual),
-                *visual == settings.visual,
-                Command::Show(*visual),
-            )
+        .enumerate()
+        .map(|(index, visual)| {
+            let label = format!("{}\t{}", text.visual(*visual), index + 1);
+            choice(&label, *visual == settings.visual, Command::Show(*visual))
         })
         .collect();
-    let palettes = Palette::ALL
-        .iter()
-        .map(|palette| {
-            choice(
-                text.palette(*palette),
-                *palette == settings.palette,
-                Command::Paint(*palette),
-            )
-        })
-        .collect();
+
+    let has_second = settings.palette == Palette::Custom && settings.custom_colors.len() == 2;
+    let own = settings.palette == Palette::Custom && !has_second;
+    let (gradients, plain): (Vec<_>, Vec<_>) = Palette::ALL
+        .into_iter()
+        .partition(|palette| palette.is_gradient());
+    let paint = |all: &[Palette]| {
+        choices(
+            all,
+            settings.palette,
+            |palette| text.palette(palette),
+            Command::Paint,
+        )
+    };
+    let mut colors = paint(&plain);
+    colors.push(Item::Line);
+    colors.extend(paint(&gradients));
+    colors.extend([
+        Item::Line,
+        choice(
+            text.palette(Palette::Custom),
+            own,
+            Command::PickColor { second: false },
+        ),
+        choice(
+            text.second_color,
+            has_second,
+            Command::PickColor { second: true },
+        ),
+    ]);
+
+    let backgrounds = choices(
+        &Background::ALL,
+        settings.background,
+        |background| text.background(background),
+        Command::Put,
+    );
+    let thicknesses = choices(
+        &Thickness::ALL,
+        settings.thickness,
+        |thickness| text.thickness(thickness),
+        Command::Thickness,
+    );
+    let growths = choices(
+        &Growth::ALL,
+        settings.growth,
+        |growth| text.growth(growth),
+        Command::Growth,
+    );
+    let motions = choices(
+        &Motion::ALL,
+        settings.motion,
+        |motion| text.motion(motion),
+        Command::Motion,
+    );
     let delays = DELAYS
         .iter()
         .map(|delay| {
@@ -599,10 +843,15 @@ fn menu(text: &Text, settings: &Settings, full_screen: bool) -> Vec<Item<Command
             choice(&label, *delay == settings.delay_ms, Command::Delay(*delay))
         })
         .collect();
+
     items.extend([
         Item::Line,
-        Item::Group(text.color.to_owned(), palettes),
-        Item::Group(text.delay.to_owned(), delays),
+        Item::Group(format!("{}\tC", text.color), colors),
+        Item::Group(format!("{}\tB", text.background), backgrounds),
+        Item::Group(text.thickness.to_owned(), thicknesses),
+        Item::Group(text.growth.to_owned(), growths),
+        Item::Group(text.motion.to_owned(), motions),
+        choice(text.reset_look, false, Command::ResetLook),
         Item::Line,
         choice(
             &format!("{}\tF11", text.full_screen),
@@ -614,10 +863,47 @@ fn menu(text: &Text, settings: &Settings, full_screen: bool) -> Vec<Item<Command
             settings.always_on_top,
             Command::AlwaysOnTop,
         ),
+        choice(
+            &format!("{}\tL", text.locked),
+            settings.locked,
+            Command::Lock,
+        ),
+        choice(
+            text.click_through,
+            settings.click_through,
+            Command::ClickThrough,
+        ),
+        Item::Line,
+        Item::Group(text.delay.to_owned(), delays),
+        choice(
+            text.start_with_windows,
+            starts_with_windows,
+            Command::StartWithWindows(!starts_with_windows),
+        ),
         Item::Line,
         choice(text.close, false, Command::Close),
     ]);
     items
+}
+
+fn choice(label: &str, checked: bool, action: Command) -> Item<Command> {
+    Item::Choice {
+        label: label.to_owned(),
+        checked,
+        action,
+    }
+}
+
+/// One menu item for every value, with a mark at the current one.
+fn choices<T: Copy + PartialEq>(
+    all: &[T],
+    current: T,
+    label: impl Fn(T) -> &'static str,
+    action: impl Fn(T) -> Command,
+) -> Vec<Item<Command>> {
+    all.iter()
+        .map(|item| choice(label(*item), *item == current, action(*item)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -651,5 +937,33 @@ mod tests {
         // Escape leaves the full screen and never closes the widget.
         assert_eq!(press(KeyCode::Escape, false, true), full_screen);
         assert_eq!(press(KeyCode::Escape, false, false), None);
+        let glass = Some(Command::Put(Background::Glass));
+        assert_eq!(press(KeyCode::KeyB, false, false), glass);
+    }
+
+    #[test]
+    fn own_color_joins_the_others() {
+        let mut settings = Settings {
+            palette: Palette::Rainbow,
+            ..Settings::default()
+        };
+        let next = |settings: &Settings| command_for(KeyCode::KeyC, false, false, settings);
+        assert_eq!(next(&settings), Some(Command::Paint(Palette::Mist)));
+        settings.custom_colors = vec![[1, 2, 3]];
+        assert_eq!(next(&settings), Some(Command::Paint(Palette::Custom)));
+        settings.palette = Palette::Custom;
+        assert_eq!(next(&settings), Some(Command::Paint(Palette::Mist)));
+    }
+
+    #[test]
+    fn wheel_keeps_proportions_and_limits() {
+        let size = PhysicalSize::new(400, 200);
+        let resize = |times| {
+            let smallest = PhysicalSize::new(200.0, 80.0);
+            scaled(size, times, smallest, PhysicalSize::new(1000, 400))
+        };
+        assert_eq!(resize(1.5), PhysicalSize::new(600, 300));
+        assert_eq!(resize(9.0), PhysicalSize::new(800, 400));
+        assert_eq!(resize(0.1), PhysicalSize::new(200, 100));
     }
 }

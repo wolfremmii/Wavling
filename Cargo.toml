@@ -1,6 +1,6 @@
 [package]
 name = "wavling"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A small desktop widget that draws the music your computer is playing"
 repository = "https://github.com/wolfremmii/Wavling"
@@ -26,7 +26,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 winit = "0.30"

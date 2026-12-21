@@ -10,16 +10,23 @@ system, so it works with any player, browser or game.
 |---|---|
 | ![Bars of different height, from low tones on the left to high tones on the right](assets/bars.png) | ![Three smooth lines crossing each other](assets/wave.png) |
 | ![Short rays around a circle](assets/circle.png) | ![Dots flying away from a glowing center](assets/particles.png) |
+| ![Colorful bars on a wallpaper, without a card behind them](assets/bars-clear.png) | ![A thick wave on a wallpaper, without a card behind it](assets/wave-clear.png) |
 
 ## Features
 
 - **Four pictures.** Bars, a smooth wave, a circle and particles. Space switches between them.
-- **Four calm colors.** Mist, Sage, Rose and Sand.
+- **With or without a background.** A dark card, a half-transparent one, or only the picture on your
+  wallpaper.
+- **Your colors.** Eight calm colors, three gradual changes, or one or two colors of your own.
+- **Your shape.** Thin or thick lines, bars that grow up, down or from the middle, calm or sharp
+  movement.
 - **Widget or full screen.** Double-click the card to fill the screen, and again to go back.
 - **No microphone.** Windows gives a copy of the sound that goes to your speakers or headphones.
   Nothing is recorded or sent anywhere.
 - **Follows your headphones.** When the sound moves to another device, Wavling moves too.
 - **Any volume.** Quiet music fills the picture as well as loud music.
+- **Out of the way.** Lock the widget in place or let clicks go through it. The menu is always at the
+  icon near the clock.
 - **Light.** The picture is drawn by the graphics card, and it rests while nothing plays.
 - **English and Russian menu.** The language is chosen by the regional format of Windows.
 
@@ -34,19 +41,26 @@ The program is not signed, so Windows may warn about an unknown publisher the fi
 
 ## Usage
 
-Start Wavling and play some music. Drag the card to move it, pull its edge to change its size, and
-click it with the right button to open the menu.
+Start Wavling and play some music. Drag the card to move it, and turn the mouse wheel over it or pull
+its edge to change its size. Click it with the right button to open the menu; the icon near the clock
+opens the same menu.
+
+Without a background the card appears while the mouse is over the widget, so you can see where to
+drag it.
 
 | Key | Action |
 |---|---|
 | Space, → | Next picture |
 | ← | Previous picture |
+| 1, 2, 3, 4 | Bars, wave, circle, particles |
 | C | Next color |
+| B | Next background |
 | F11, F, Enter, double click | Full screen |
 | Esc | Leave the full screen |
 | T | Always on top |
+| L | Lock in place |
 
-The widget remembers its place, size, picture and color.
+The widget remembers its place, size and look.
 
 **The picture is ahead of the sound?** Wireless headphones play a little later than the computer.
 Choose a delay in the menu: 200 ms suits most of them.
@@ -54,7 +68,11 @@ Choose a delay in the menu: 200 ms suits most of them.
 | Option | Meaning |
 |---|---|
 | `--visual <bars\|wave\|circle\|particles>` | Start with this picture |
-| `--palette <mist\|sage\|rose\|sand>` | Start with this color |
+| `--palette <NAME>` | Start with this color: `mist`, `sage`, `rose`, `sand`, `sky`, `lavender`, `coral`, `snow`, `sunset`, `ocean` or `rainbow` |
+| `--color <COLORS>` | Start with your own color, or two: `"#ff8800"`, `"#ff8800,#0088ff"` |
+| `--background <dark\|glass\|clear>` | Start with this background |
+| `--thickness <thin\|normal\|thick>` | Start with lines of this thickness |
+| `--growth <bottom\|middle\|top>` | Where the bars grow from |
 | `--full-screen` | Start on the full screen |
 | `--lang <en\|ru>` | Language of the menu |
 

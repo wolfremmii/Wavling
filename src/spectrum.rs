@@ -44,6 +44,8 @@ pub struct Analyzer {
     ceiling: f32,
     bass_average: f32,
     since_beat: f32,
+    /// More than 1 makes the movement calmer, less than 1 makes it sharper.
+    pub smoothness: f32,
     pub sound: Sound,
 }
 
@@ -64,6 +66,7 @@ impl Analyzer {
             ceiling: QUIETEST_CEILING_DB,
             bass_average: 0.0,
             since_beat: 1.0,
+            smoothness: 1.0,
             sound: Sound {
                 bands: [0.0; BANDS],
                 level: 0.0,
@@ -107,7 +110,7 @@ impl Analyzer {
                 bass += target / (BANDS / 8) as f32;
             }
             let speed = if target > *value { RISE } else { FALL };
-            *value = approach(*value, target, elapsed, speed);
+            *value = approach(*value, target, elapsed, speed * self.smoothness);
             if *value < 0.002 {
                 *value = 0.0;
             }
